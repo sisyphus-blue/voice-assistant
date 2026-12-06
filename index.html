@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F3F5F8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0F1724" media="(prefers-color-scheme: dark)">
+  <title>Voice Assistant</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="top-text">
+      <h1 id="dayTitle">Today</h1>
+      <p id="daySub" class="sub"></p>
+    </div>
+    <div class="top-actions">
+      <button id="syncBtn" class="sync" type="button" aria-label="Sync now">
+        <span id="syncState">Not connected</span>
+      </button>
+      <button id="settingsBtn" class="icon-btn" type="button" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4L6.6 11a7.6 7.6 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="view-today" class="view" aria-label="Today"></section>
+    <section id="view-week" class="view" aria-label="Week" hidden></section>
+    <section id="view-notes" class="view" aria-label="Notes" hidden>
+      <label class="search">
+        <span class="visually-hidden">Search notes</span>
+        <input id="noteSearch" type="search" placeholder="Search notes">
+      </label>
+      <div id="notesList"></div>
+    </section>
+    <section id="view-review" class="view" aria-label="Review" hidden></section>
+  </main>
+
+  <nav class="tabs" aria-label="Views">
+    <button class="tab" data-view="today" aria-current="page" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg>
+      Today
+    </button>
+    <button class="tab" data-view="week" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>
+      Week
+    </button>
+    <div class="rec-slot">
+      <button id="recBtn" class="rec" type="button" aria-label="Record">
+        <svg class="mic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+        <span class="stop" aria-hidden="true"></span>
+      </button>
+    </div>
+    <button class="tab" data-view="notes" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6Z"/><path d="M14 3v5h5M9 13h7M9 17h5"/></svg>
+      Notes
+    </button>
+    <button class="tab" data-view="review" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V5M19 20v-7"/></svg>
+      Review
+    </button>
+  </nav>
+
+  <!-- Recording sheet -->
+  <div id="sheet" class="sheet" hidden>
+    <div class="sheet-head">
+      <button id="recStatus" class="rec-status" type="button">Listening</button>
+      <button id="cancelRec" class="text-btn" type="button">Cancel</button>
+    </div>
+    <label class="visually-hidden" for="transcript">What you said</label>
+    <textarea id="transcript" class="transcript" rows="6" placeholder="Start talking. Say tasks, deadlines, reminders or ideas."></textarea>
+    <p id="recHint" class="rec-hint">Tap the red button again to save.</p>
+  </div>
+
+  <!-- Settings -->
+  <dialog id="settings" class="settings">
+    <form method="dialog" id="settingsForm">
+      <h2>Settings</h2>
+      <label>Backend URL
+        <input id="setUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" required>
+      </label>
+      <label>Token
+        <input id="setToken" type="text" placeholder="From the setup log" autocomplete="off" required>
+      </label>
+      <label>Speech language
+        <select id="setLang">
+          <option value="en-GB">English (UK)</option>
+          <option value="en-US">English (US)</option>
+          <option value="en-IN">English (India)</option>
+          <option value="de-AT">Deutsch (Österreich)</option>
+          <option value="fr-FR">Français</option>
+          <option value="bn-IN">বাংলা</option>
+        </select>
+      </label>
+      <p id="testResult" class="test-result" role="status"></p>
+      <div class="form-actions">
+        <button id="testBtn" type="button" class="secondary">Test connection</button>
+        <button id="saveSettings" type="submit" class="primary">Save</button>
+      </div>
+      <button id="closeSettings" type="button" class="text-btn close">Close</button>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
