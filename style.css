@@ -49,7 +49,7 @@ body {
   font-size: var(--step-0);
   line-height: 1.45;
   -webkit-tap-highlight-color: transparent;
-  padding-bottom: calc(var(--tabbar) + var(--safe-b) + 24px);
+  padding-bottom: calc(var(--tabbar) + var(--safe-b) + 96px);
 }
 
 button, input, select, textarea { font: inherit; color: inherit; }
@@ -328,7 +328,7 @@ body.recording .rec::after {
 
 .toasts {
   position: fixed; left: 0; right: 0; z-index: 30;
-  bottom: calc(var(--tabbar) + var(--safe-b) + 40px);
+  bottom: calc(var(--tabbar) + var(--safe-b) + 84px);
   display: grid; gap: 8px; justify-items: center; padding: 0 16px;
   pointer-events: none;
 }
@@ -350,3 +350,59 @@ body.recording .rec::after {
 @media (min-width: 900px) {
   .top h1 { font-size: 2rem; }
 }
+
+/* ---------- Camera button ---------- */
+
+.cam {
+  position: fixed; z-index: 19;
+  right: max(16px, calc((100vw - 680px) / 2 + 16px));
+  bottom: calc(var(--tabbar) + var(--safe-b) + 16px);
+  width: 54px; height: 54px; border-radius: 50%;
+  border: 0; background: var(--ink); color: var(--paper);
+  display: grid; place-items: center;
+  box-shadow: 0 6px 16px rgba(15, 23, 36, 0.28);
+}
+.cam svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+body.recording .cam { display: none; }
+
+/* ---------- Recording: level meter and mode ---------- */
+
+.sheet-head > div { display: flex; gap: 10px; }
+.meter { height: 10px; margin: 26px 0 8px; border-radius: 6px; background: var(--line); overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--record); transform-origin: left center; transform: scaleX(0.02); transition: transform 80ms linear; }
+.sheet[data-mode="audio"] .rec-hint { font-size: var(--step-0); color: var(--ink); max-width: 36ch; }
+
+/* ---------- Dialog forms: editor and photo ---------- */
+
+.settings { max-height: 92vh; overflow: auto; }
+.settings textarea {
+  font-weight: 400; font-size: var(--step-0); line-height: 1.4;
+  padding: 11px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); resize: vertical;
+}
+.seg { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.seg legend { font-size: var(--step--1); font-weight: 700; margin-bottom: 6px; padding: 0; width: 100%; }
+.seg label { display: block; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span {
+  display: inline-block; padding: 9px 14px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--paper);
+  font-size: var(--step--1); font-weight: 400; cursor: pointer;
+}
+.seg input:checked + span { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 700; }
+.seg input:focus-visible + span { outline: 3px solid var(--focus); outline-offset: 2px; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row3 label:first-child { grid-column: 1 / -1; }
+.row3 input { min-width: 0; width: 100%; }
+.hint { margin: 6px 0 0; color: var(--muted); font-size: var(--step--1); }
+.photo-preview { width: 100%; max-height: 40vh; object-fit: contain; border-radius: 10px; background: var(--paper); }
+.photo-dlg .form-actions { flex-wrap: wrap; }
+
+.add-row { margin: 28px 0 0; }
+
+/* ---------- Photos in the Notes list ---------- */
+
+.note.photo { display: grid; grid-template-columns: 76px 1fr; gap: 14px; align-items: start; }
+.note.photo .thumb { width: 76px; height: 76px; border-radius: 8px; overflow: hidden; background: var(--line); }
+.note.photo .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.note.photo .photo-text { min-width: 0; }
+.note.photo .pill { margin-top: 6px; }

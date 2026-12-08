@@ -1,28 +1,61 @@
 'use strict';
 
 /* Voice Assistant: phone and PC app.
- * Records speech, keeps it on the device until the backend confirms it,
- * and shows today's blocks, the week, notes and a weekly review. */
+ * Records voice (sent as audio for Whisper on your PC, or Chrome's instant text),
+ * takes photos, lets you add and edit tasks by hand, keeps everything on the
+ * device until the backend confirms it, and shows today, the week, notes and a review. */
 
 (() => {
   const KEYS = { settings: 'va.settings', cache: 'va.cache', queue: 'va.queue', failed: 'va.failed' };
   const LOCALE = 'en-GB';
+  const MAX_RECORD_SEC = 600;
 
   const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } };
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } };
 
-  let settings = Object.assign({ url: '', token: '', lang: 'en-GB' }, load(KEYS.settings, {}));
-  let cache = Object.assign({ tasks: [], notes: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
-  let queue = load(KEYS.queue, []);
+  let settings = Object.assign({ url: '', token: '', lang: 'en-GB', voice: 'whisper' }, load(KEYS.settings, {}));
+  let cache = Object.assign({ tasks: [], notes: [], photos: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
+  let queue = load(KEYS.queue, []);        // small text jobs: capture, status, update, add
   let failed = load(KEYS.failed, []);
+  let outbox = [];                         // photos and voice recordings, kept in IndexedDB
   let view = 'today';
   let flushing = false;
   let syncing = false;
   const expanded = new Set();
+  const thumbCache = {};
+  const thumbAsked = new Set();
 
   const $ = s => document.querySelector(s);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const configured = () => Boolean(settings.url && settings.token);
+
+  /* ---------------- IndexedDB: photos, audio and thumbnails ---------------- */
+
+  const idb = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((resolve, reject) => {
+      const r = indexedDB.open('voice-assistant', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('outbox', { keyPath: 'qid' }); r.result.createObjectStore('thumbs'); };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    }));
+    const run = async (store, mode, fn) => {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(store, mode);
+        const req = fn(tx.objectStore(store));
+        tx.oncomplete = () => resolve(req && 'result' in req ? req.result : undefined);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    };
+    return {
+      put: (store, val, key) => run(store, 'readwrite', s => (key === undefined ? s.put(val) : s.put(val, key))),
+      get: (store, key) => run(store, 'readonly', s => s.get(key)),
+      del: (store, key) => run(store, 'readwrite', s => s.delete(key)),
+      all: store => run(store, 'readonly', s => s.getAll()),
+    };
+  })();
 
   /* ---------------- Dates (all local time, "yyyy-MM-dd HH:mm") ---------------- */
 
@@ -46,6 +79,13 @@
     return shortDay(d);
   };
   const relDayLower = s => { const r = relDay(s); return /^(Today|Tomorrow|Yesterday)$/.test(r) ? r.toLowerCase() : r; };
+  const clock = sec => Math.floor(sec / 60) + ':' + pad(Math.floor(sec % 60));
+  const addMinutesHM = (t, min) => {
+    const [h, m] = String(t || '09:00').split(':').map(Number);
+    const total = Math.min(23 * 60 + 55, h * 60 + m + min);
+    return pad(Math.floor(total / 60)) + ':' + pad(total % 60);
+  };
+  const minutesBetween = (a, b) => { const x = parse(a), y = parse(b); return x && y ? Math.round((y - x) / 60000) : 0; };
 
   /* ---------------- Backend calls ---------------- */
 
@@ -84,7 +124,14 @@
     return data;
   }
 
-  /* ---------------- Queue: nothing you say is lost offline ---------------- */
+  const blobToBase64 = blob => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+
+  /* ---------------- Queue: nothing is lost offline ---------------- */
 
   function newId() { return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
@@ -96,39 +143,99 @@
     flush();
   }
 
+  async function addToOutbox(job) {
+    job.qid = job.qid || newId();
+    job.created = stamp(new Date());
+    try { await idb.put('outbox', job); } catch (e) { toast('Could not store it on this device', String(e && e.message || e), true); return false; }
+    outbox.push(job);
+    updateSyncState();
+    render();
+    flush();
+    return true;
+  }
+
+  function sendJob(job) {
+    if (job.kind === 'capture') return api('capture', { text: job.text, clientId: job.qid, recordedAt: job.recordedAt });
+    if (job.kind === 'status') return api('status', { id: job.id, status: job.status });
+    if (job.kind === 'update') return api('update', { id: job.id, fields: job.fields });
+    if (job.kind === 'add') return api('add', { clientId: job.qid, fields: job.fields });
+    return Promise.reject(new Error('Unknown job'));
+  }
+
+  function afterJob(job, data) {
+    if (job.kind === 'capture') showResults(data);
+    if ((job.kind === 'update' || job.kind === 'add') && data.result) {
+      const r = data.result;
+      if (job.fields && job.fields.when === 'auto' && r.task) {
+        toast((job.kind === 'add' ? 'Task added: ' : 'Scheduled: ') + r.title,
+          r.task.block_start ? relDay(r.task.block_start) + ', ' + hm(r.task.block_start) + '–' + hm(r.task.block_end) + '.' : 'No time block.');
+      }
+      if (r.message) toast(r.title, r.message, true);
+    }
+  }
+
   async function flush() {
     if (flushing || !configured() || !navigator.onLine) { updateSyncState(); return; }
     flushing = true;
     updateSyncState();
+    let reachable = true;
     try {
       while (queue.length) {
         const job = queue[0];
         try {
-          const data = job.kind === 'capture'
-            ? await api('capture', { text: job.text, clientId: job.qid, recordedAt: job.recordedAt })
-            : await api('status', { id: job.id, status: job.status });
+          const data = await sendJob(job);
           queue.shift();
           save(KEYS.queue, queue);
-          if (job.kind === 'capture') showResults(data);
+          afterJob(job, data);
         } catch (err) {
-          if (err.network) break;                       // keep it, try again later
-          if (err.config) { toast('Check your settings', err.message, true); break; }
+          if (err.network) { reachable = false; break; }
+          if (err.config) { reachable = false; toast('Check your settings', err.message, true); break; }
           job.tries = (job.tries || 0) + 1;
           job.error = err.message;
           if (job.tries >= 3) {
             queue.shift();
             if (job.kind === 'capture') { failed.push(job); save(KEYS.failed, failed); }
-            toast('Could not process a recording', err.message, true);
+            toast(job.kind === 'capture' ? 'Could not process a recording' : 'Could not save a change', err.message, true);
           }
           save(KEYS.queue, queue);
           if (job.tries < 3) break;
         }
       }
+      if (reachable) await flushOutbox();
     } finally {
       flushing = false;
       updateSyncState();
     }
     await sync();
+  }
+
+  async function flushOutbox() {
+    const jobs = outbox.slice().sort((a, b) => String(a.created).localeCompare(String(b.created)));
+    for (const job of jobs) {
+      try {
+        const data64 = await blobToBase64(job.blob);
+        let res;
+        if (job.kind === 'photo') {
+          res = await api('photo', { clientId: job.qid, data: data64, thumb: job.thumb, caption: job.caption, area: job.area, takenAt: job.takenAt });
+        } else {
+          res = await api('audio', { clientId: job.qid, data: data64, mime: job.mime, seconds: job.seconds, recordedAt: job.recordedAt });
+        }
+        await idb.del('outbox', job.qid);
+        outbox = outbox.filter(j => j.qid !== job.qid);
+        if (job.kind === 'photo') {
+          const id = res.result && res.result.id;
+          if (id && job.thumb) { thumbCache[id] = job.thumb; idb.put('thumbs', job.thumb, id).catch(() => {}); }
+          toast('Photo saved', job.caption || 'In Drive, Voice Assistant/Photos.');
+        }
+      } catch (err) {
+        if (!err.network) {
+          job.error = err.message;
+          toast(job.kind === 'photo' ? 'Could not upload a photo' : 'Could not upload a recording', err.message, true);
+        }
+        return false;     // keep it and everything after it for the next try
+      }
+    }
+    return true;
   }
 
   async function sync() {
@@ -137,9 +244,9 @@
     updateSyncState();
     try {
       const data = await api('sync');
-      cache = { tasks: data.tasks || [], notes: data.notes || [], pending: data.pending || [],
+      cache = { tasks: data.tasks || [], notes: data.notes || [], photos: data.photos || [], pending: data.pending || [],
                 workerSeen: data.workerSeen || '', aiMode: data.aiMode || '', syncedAt: stamp(new Date()) };
-      applyPendingStatus();
+      applyPending();
       save(KEYS.cache, cache);
       render();
     } catch (err) {
@@ -150,16 +257,38 @@
     }
   }
 
-  function applyPendingStatus() {
-    queue.filter(j => j.kind === 'status').forEach(j => {
-      const t = cache.tasks.find(x => x.id === j.id);
-      if (t) { t.status = j.status; t.completed_at = j.status === 'done' ? (j.at || stamp(new Date())) : ''; }
+  /* Changes made on this device that the backend has not confirmed yet. */
+  function patchTask(t, f) {
+    ['title', 'details', 'area', 'due_date'].forEach(k => { if (k in f) t[k] = f[k]; });
+    if (f.when === 'time') { t.block_start = f.block_start; t.block_end = f.block_end; t._finding = false; }
+    else if (f.when === 'none') { t.block_start = ''; t.block_end = ''; t._finding = false; }
+    else if (f.when === 'auto') t._finding = true;
+  }
+
+  function localTask(job) {
+    const t = { id: 'local-' + job.qid, created: stamp(new Date()), title: '', details: '', area: 'personal', status: 'open',
+                due_date: '', block_start: '', block_end: '', completed_at: '', _local: true };
+    patchTask(t, job.fields);
+    return t;
+  }
+
+  function applyPending() {
+    queue.forEach(j => {
+      if (j.kind === 'status') {
+        const t = cache.tasks.find(x => x.id === j.id);
+        if (t) { t.status = j.status; t.completed_at = j.status === 'done' ? (j.at || stamp(new Date())) : ''; }
+      } else if (j.kind === 'update') {
+        const t = cache.tasks.find(x => x.id === j.id);
+        if (t) patchTask(t, j.fields);
+      } else if (j.kind === 'add' && !cache.tasks.some(t => t.id === 'local-' + j.qid)) {
+        cache.tasks.push(localTask(j));
+      }
     });
   }
 
   function setTaskStatus(id, status) {
     const t = cache.tasks.find(x => x.id === id);
-    if (!t) return;
+    if (!t || t._local) return;
     t.status = status;
     t.completed_at = status === 'done' ? stamp(new Date()) : '';
     save(KEYS.cache, cache);
@@ -172,11 +301,13 @@
     const btn = $('#syncBtn');
     const label = $('#syncState');
     btn.classList.remove('waiting');
-    if (queue.length) {
-      label.textContent = queue.length + ' waiting';
+    const n = queue.length + outbox.length;
+    if (n) {
+      label.textContent = n + ' waiting';
       btn.classList.add('waiting');
       if (!configured()) label.textContent += ', not connected';
       else if (!navigator.onLine) label.textContent += ', offline';
+      else if (flushing) label.textContent = 'Sending ' + n;
       return;
     }
     if (!configured()) label.textContent = 'Not connected';
@@ -224,21 +355,23 @@
   const byTime = (a, b) => sortKey(a).localeCompare(sortKey(b));
   const isLate = t => t.status === 'open' &&
     ((t.due_date && t.due_date < today()) || (t.block_start && t.block_start.slice(0, 10) < today()));
+  const addTaskButton = '<p class="add-row"><button class="pill" type="button" data-add-task>Add a task by hand</button></p>';
 
   function taskRow(t, opts) {
     opts = opts || {};
     const done = t.status === 'done';
-    const time = t.block_start
-      ? esc(hm(t.block_start)) + '<small>' + esc(hm(t.block_end)) + '</small>'
+    const time = t._finding ? '<small>finding a slot</small>'
+      : t.block_start ? esc(hm(t.block_start)) + '<small>' + esc(hm(t.block_end)) + '</small>'
       : '<small>' + (t.due_date ? 'due' : 'no time') + '</small>';
     const meta = [];
+    if (t._local) meta.push('Saving');
     if (opts.showDay && t.block_start) meta.push(esc(relDay(t.block_start)));
     if (t.due_date) {
       const late = !done && t.due_date < today();
       meta.push('<span class="' + (late ? 'due-late' : '') + '">Due ' + esc(relDayLower(t.due_date)) + '</span>');
     }
     if (done && t.completed_at) meta.push('Done ' + esc(hm(t.completed_at)));
-    const isOpen = expanded.has(t.id);
+    const isOpen = expanded.has(t.id) && !t._local;
     return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + '" data-id="' + esc(t.id) + '">' +
       '<div class="time">' + time + '</div>' +
       '<div class="body">' +
@@ -248,12 +381,14 @@
           (t.details ? '<p>' + esc(t.details) + '</p>' : '') +
           '<p class="meta">' + (t.area === 'work' ? 'Work' : 'Personal') + ', added ' + esc(relDayLower(t.created)) + ' ' + esc(hm(t.created)) + '</p>' +
           '<div class="row-actions">' +
+            '<button class="pill" type="button" data-act="edit">Edit</button>' +
             '<button class="pill" type="button" data-act="' + (done ? 'reopen' : 'done') + '">' + (done ? 'Reopen' : 'Mark done') + '</button>' +
             '<button class="pill danger" type="button" data-act="delete">Delete task</button>' +
           '</div></div>' : '') +
       '</div>' +
-      '<button class="check" type="button" data-act="' + (done ? 'reopen' : 'done') + '" aria-label="' +
-        (done ? 'Reopen ' : 'Mark done: ') + esc(t.title) + '"><span></span></button>' +
+      (t._local ? '<span class="check" aria-hidden="true"></span>'
+        : '<button class="check" type="button" data-act="' + (done ? 'reopen' : 'done') + '" aria-label="' +
+          (done ? 'Reopen ' : 'Mark done: ') + esc(t.title) + '"><span></span></button>') +
     '</div>';
   }
 
@@ -276,15 +411,18 @@
   }
 
   function waitingBlock() {
+    const local = outbox.filter(j => j.kind === 'audio');
     const items = cache.pending || [];
-    if (!items.length) return '';
+    if (!items.length && !local.length) return '';
     const seen = cache.workerSeen
       ? 'Your PC last checked in ' + relDayLower(cache.workerSeen) + ' at ' + hm(cache.workerSeen) + '.'
       : 'Your PC has not checked in yet. Start the worker on your PC.';
     return '<div class="group waiting"><h2>Waiting for your PC</h2>' +
+      local.map(j => '<div class="waiting-item"><span class="when">' + esc(relDay(j.recordedAt)) + ' ' + esc(hm(j.recordedAt)) +
+        ', on this device</span><p>Voice recording (' + clock(j.seconds) + '), uploads when online</p></div>').join('') +
       items.map(p => '<div class="waiting-item"><span class="when">' + esc(relDay(p.created)) + ' ' + esc(hm(p.created)) + '</span>' +
         '<p>' + esc(p.text) + '</p></div>').join('') +
-      '<p class="review-note">' + esc(seen) + ' These will be sorted into tasks and notes when it is on.</p></div>';
+      '<p class="review-note">' + esc(seen) + ' Recordings are turned into text and sorted when it is on.</p></div>';
   }
 
   function renderToday() {
@@ -314,7 +452,7 @@
       html += '<div class="empty"><strong>Nothing planned today</strong>Tap the red button and say what you need to do, ' +
         'for example: "Send the supplier report to Maria by Friday."</div>';
     }
-    $('#view-today').innerHTML = html;
+    $('#view-today').innerHTML = html + addTaskButton;
   }
 
   function renderWeek() {
@@ -337,26 +475,75 @@
     $('#dayTitle').textContent = 'Next 7 days';
     $('#daySub').textContent = count ? count + (count === 1 ? ' task planned' : ' tasks planned') : 'Nothing planned';
     if (!html) html = '<div class="empty"><strong>A clear week</strong>New tasks you record will land here in free time slots.</div>';
-    $('#view-week').innerHTML = html;
+    $('#view-week').innerHTML = html + addTaskButton;
+  }
+
+  function photoItem(p, local) {
+    const src = local ? p.thumb : thumbCache[p.id];
+    const created = local ? p.takenAt : p.created;
+    return '<article class="note photo"' + (local ? ' data-local-photo="' + esc(p.qid) + '"' : ' data-photo="' + esc(p.id) + '"') + '>' +
+      '<div class="thumb">' + (src ? '<img alt="" src="' + esc(src) + '">' : '<span aria-hidden="true"></span>') + '</div>' +
+      '<div class="photo-text">' +
+        '<h3>' + esc(p.caption || 'Photo') + '</h3>' +
+        '<p class="meta">' + esc(relDay(created)) + ' ' + esc(hm(created)) + ', <span class="area-' + esc(p.area) + '">' +
+          (p.area === 'work' ? 'Work' : 'Personal') + '</span>' + (local ? ', not uploaded yet' : '') + '</p>' +
+        (local ? '<button class="pill danger" type="button" data-discard-photo>Discard</button>'
+          : (p.url ? '<a href="' + esc(p.url) + '" target="_blank" rel="noopener">Open in Drive</a>' : '')) +
+      '</div></article>';
   }
 
   function renderNotes() {
     const q = $('#noteSearch').value.trim().toLowerCase();
-    const notes = cache.notes.filter(n => !q ||
-      (n.title + ' ' + n.body + ' ' + (n.tags || []).join(' ')).toLowerCase().indexOf(q) !== -1);
+    const match = s => !q || String(s).toLowerCase().indexOf(q) !== -1;
+    const items = []
+      .concat(cache.notes.filter(n => match(n.title + ' ' + n.body + ' ' + (n.tags || []).join(' '))).map(n => ({ type: 'note', at: n.created, n })))
+      .concat((cache.photos || []).filter(p => match(p.caption)).map(p => ({ type: 'photo', at: p.created, n: p })))
+      .concat(outbox.filter(j => j.kind === 'photo' && match(j.caption)).map(j => ({ type: 'local', at: j.takenAt, n: j })))
+      .sort((a, b) => String(b.at).localeCompare(String(a.at)));
+    const nPhotos = (cache.photos || []).length + outbox.filter(j => j.kind === 'photo').length;
     $('#dayTitle').textContent = 'Notes';
-    $('#daySub').textContent = cache.notes.length ? cache.notes.length + ' recent ideas and notes' : 'Ideas you record show up here';
-    $('#notesList').innerHTML = notes.length ? notes.map(n =>
-      '<article class="note" data-note="' + esc(n.id) + '">' +
+    $('#daySub').textContent = cache.notes.length || nPhotos
+      ? cache.notes.length + (cache.notes.length === 1 ? ' note, ' : ' notes, ') + nPhotos + (nPhotos === 1 ? ' photo' : ' photos')
+      : 'Ideas and photos show up here';
+    $('#notesList').innerHTML = items.length ? items.map(it => {
+      if (it.type === 'photo') return photoItem(it.n, false);
+      if (it.type === 'local') return photoItem(it.n, true);
+      const n = it.n;
+      return '<article class="note" data-note="' + esc(n.id) + '">' +
         '<h3>' + esc(n.title) + '</h3>' +
         '<p class="meta">' + esc(relDay(n.created)) + ' ' + esc(hm(n.created)) + ', <span class="area-' + esc(n.area) + '">' +
           (n.area === 'work' ? 'Work' : 'Personal') + '</span>' +
           ((n.tags || []).length ? ', ' + (n.tags || []).map(x => '#' + esc(x)).join(' ') : '') + '</p>' +
         '<p>' + esc(n.body) + '</p>' +
         (n.url ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">Open in Drive</a>' : '') +
-      '</article>').join('')
-      : '<div class="empty"><strong>' + (q ? 'No notes match' : 'No notes yet') + '</strong>' +
-        (q ? 'Try another word.' : 'Tap the red button and say an idea, like "Idea: a short film about the last tram of the night."') + '</div>';
+      '</article>';
+    }).join('')
+      : '<div class="empty"><strong>' + (q ? 'Nothing matches' : 'No notes yet') + '</strong>' +
+        (q ? 'Try another word.' : 'Say an idea after tapping the red button, or take a photo with the camera button.') + '</div>';
+    loadThumbs();
+  }
+
+  async function loadThumbs() {
+    const ids = (cache.photos || []).map(p => p.id).filter(id => !thumbCache[id] && !thumbAsked.has(id));
+    if (!ids.length) return;
+    ids.forEach(id => thumbAsked.add(id));
+    const missing = [];
+    for (const id of ids) {
+      try { const t = await idb.get('thumbs', id); if (t) thumbCache[id] = t; else missing.push(id); } catch (e) { missing.push(id); }
+    }
+    if (missing.length && configured() && navigator.onLine) {
+      try {
+        const r = await api('thumbs', { ids: missing.slice(0, 40) });
+        Object.keys(r.thumbs || {}).forEach(id => { thumbCache[id] = r.thumbs[id]; idb.put('thumbs', r.thumbs[id], id).catch(() => {}); });
+      } catch (e) { missing.forEach(id => thumbAsked.delete(id)); }
+    }
+    if (view === 'notes') {
+      document.querySelectorAll('[data-photo]').forEach(el => {
+        const src = thumbCache[el.dataset.photo];
+        const box = el.querySelector('.thumb');
+        if (src && box && !box.querySelector('img')) box.innerHTML = '<img alt="" src="' + esc(src) + '">';
+      });
+    }
   }
 
   function weekStart(offset) {
@@ -369,7 +556,7 @@
     const s = weekStart(offset);
     const e = addDays(s, 7);
     const inW = x => { const d = String(x || '').slice(0, 10); return d && d >= s && d < e; };
-    const ts = cache.tasks.filter(t => t.area === area && t.status !== 'cancelled');
+    const ts = cache.tasks.filter(t => t.area === area && t.status !== 'cancelled' && !t._local);
     const done = ts.filter(t => t.status === 'done' && inW(t.completed_at));
     return {
       added: ts.filter(t => inW(t.created)).length,
@@ -433,10 +620,13 @@
   /* ---------------- Recording ---------------- */
 
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const canRecordAudio = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   const sheet = $('#sheet');
   const transcript = $('#transcript');
   const recStatus = $('#recStatus');
   const recHint = $('#recHint');
+  const meter = $('#meter');
+  let mode = 'text';            // 'audio' (Whisper), 'chrome' (instant text) or 'text' (typing)
   let rec = null;
   let wantListening = false;
   let committed = '';
@@ -444,6 +634,8 @@
   let recordedAt = '';
   let recStart = 0;
   let timer = null;
+  let media = null;             // { stream, recorder, chunks, ctx, raf, mime }
+  let wakeLock = null;
   const join = (a, b) => [a, b].map(x => String(x || '').trim()).filter(Boolean).join(' ');
   const recording = () => !sheet.hidden;
 
@@ -452,10 +644,27 @@
     recStatus.classList.toggle('paused', Boolean(paused));
   }
 
+  function setMode(m) {
+    mode = m;
+    sheet.dataset.mode = m;
+    transcript.hidden = m === 'audio';
+    meter.hidden = m !== 'audio';
+    $('#typeInstead').hidden = m === 'text';
+  }
+
   function tick() {
-    if (!wantListening) return;
     const s = Math.floor((Date.now() - recStart) / 1000);
-    setRecStatus('Listening ' + Math.floor(s / 60) + ':' + pad(s % 60));
+    if (mode === 'audio') {
+      setRecStatus('Recording ' + clock(s));
+      if (s >= MAX_RECORD_SEC) finishRecording();
+    } else if (wantListening) setRecStatus('Listening ' + clock(s));
+  }
+
+  async function keepScreenOn(on) {
+    try {
+      if (on && 'wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+      else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) { /* not supported or not allowed */ }
   }
 
   function openRecorder() {
@@ -466,12 +675,85 @@
     sheet.hidden = false;
     document.body.classList.add('recording');
     $('#recBtn').setAttribute('aria-label', 'Save recording');
-    if (!SR) {
-      setRecStatus('Type your note', true);
-      recHint.textContent = 'Voice input is not available in this browser. Type here, or use your keyboard mic (on Windows press Win + H). Tap the red button to save.';
-      transcript.focus();
-      return;
+    keepScreenOn(true);
+    if (settings.voice !== 'chrome' && canRecordAudio) { startAudio(); return; }
+    if (SR) { startChrome(); return; }
+    startTyping('Voice input is not available in this browser. Type here, or use your keyboard mic (on Windows press Win + H). Tap the red button to save.');
+  }
+
+  function startTyping(hint) {
+    setMode('text');
+    setRecStatus('Type your note', true);
+    recHint.textContent = hint || 'Type here, then tap the red button to save.';
+    transcript.focus();
+  }
+
+  /* Whisper mode: record audio, the PC turns it into text */
+  async function startAudio() {
+    setMode('audio');
+    setRecStatus('Starting microphone…', true);
+    recHint.textContent = 'Speak as long as you like. Tap the red button to save; your PC turns it into text with Whisper.';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      if (!recording()) { stream.getTracks().forEach(t => t.stop()); return; }
+      const mime = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'].find(m => MediaRecorder.isTypeSupported(m)) || '';
+      const recorder = new MediaRecorder(stream, Object.assign({ audioBitsPerSecond: 32000 }, mime ? { mimeType: mime } : {}));
+      const m = { stream, recorder, chunks: [], ctx: null, raf: 0, mime: recorder.mimeType || mime || 'audio/webm' };
+      media = m;
+      recorder.ondataavailable = e => { if (e.data && e.data.size) m.chunks.push(e.data); };   // the last chunk arrives after stop()
+      recorder.start(1000);
+      startMeter(stream);
+      recStart = Date.now();
+      clearInterval(timer);
+      timer = setInterval(tick, 500);
+      tick();
+    } catch (err) {
+      media = null;
+      const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+      startTyping(denied ? 'Microphone access is blocked. Allow it for this site in Chrome, or type instead.' : 'Could not start the microphone (' + (err && err.message || err) + '). Type instead.');
     }
+  }
+
+  function startMeter(stream) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      const bar = meter.querySelector('i');
+      const draw = () => {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+        bar.style.transform = 'scaleX(' + Math.min(1, Math.sqrt(sum / buf.length) * 4).toFixed(3) + ')';
+        if (media) media.raf = requestAnimationFrame(draw);
+      };
+      media.ctx = ctx;
+      draw();
+    } catch (e) { /* the meter is a nice-to-have */ }
+  }
+
+  function stopAudio() {
+    return new Promise(resolve => {
+      if (!media) { resolve(null); return; }
+      const m = media;
+      media = null;
+      cancelAnimationFrame(m.raf);
+      const done = () => {
+        m.stream.getTracks().forEach(t => t.stop());
+        if (m.ctx) m.ctx.close().catch(() => {});
+        resolve({ blob: new Blob(m.chunks, { type: m.mime }), mime: m.mime });
+      };
+      if (m.recorder.state === 'inactive') done();
+      else { m.recorder.onstop = done; m.recorder.stop(); }
+    });
+  }
+
+  /* Chrome mode: instant text from Chrome's own recogniser */
+  function startChrome() {
+    setMode('chrome');
     recHint.textContent = 'Tap the red button again to save. Tap the text to edit it.';
     startListening();
   }
@@ -501,7 +783,7 @@
         } else if (e.error === 'network') {
           wantListening = false;
           setRecStatus('Voice needs internet', true);
-          recHint.textContent = 'Speech recognition needs a connection. Type instead; it will be sent when you are back online.';
+          recHint.textContent = 'Chrome speech needs a connection. Switch to Whisper in settings, or type instead.';
         }
       };
       rec.onend = () => {
@@ -521,7 +803,7 @@
     wantListening = false;
     clearInterval(timer);
     if (rec) { try { rec.stop(); } catch (e) { /* not running */ } }
-    if (SR) setRecStatus(label || 'Paused. Tap here to keep talking', true);
+    if (mode === 'chrome') setRecStatus(label || 'Paused. Tap here to keep talking', true);
   }
 
   function closeRecorder() {
@@ -530,9 +812,23 @@
     sheet.hidden = true;
     document.body.classList.remove('recording');
     $('#recBtn').setAttribute('aria-label', 'Record');
+    keepScreenOn(false);
   }
 
-  function finishRecording() {
+  async function finishRecording() {
+    if (mode === 'audio') {
+      clearInterval(timer);
+      const seconds = Math.round((Date.now() - recStart) / 1000);
+      const out = await stopAudio();
+      closeRecorder();
+      if (!out || out.blob.size < 1500 || seconds < 1) { toast('Nothing recorded', 'Tap the red button and start talking.'); return; }
+      const ok = await addToOutbox({ kind: 'audio', blob: out.blob, mime: out.mime, seconds: seconds, recordedAt: recordedAt });
+      if (ok) {
+        toast('Recording saved (' + clock(seconds) + ')', !configured() ? 'Connect the backend in settings to send it.'
+          : !navigator.onLine ? 'It uploads when you are back online.' : 'Your PC will turn it into text and sort it.');
+      }
+      return;
+    }
     pauseListening('Saving');
     setTimeout(() => {               // give the recogniser a moment to deliver the last words
       const text = transcript.value.trim();
@@ -541,13 +837,150 @@
       enqueue({ kind: 'capture', text: text, recordedAt: recordedAt });
       if (!configured()) toast('Saved on this device', 'Connect the backend in settings to sort it into tasks and notes.');
       else if (!navigator.onLine) toast('Saved on this device', 'It will be sent when you are back online.');
-    }, 450);
+    }, mode === 'chrome' ? 450 : 0);
   }
 
   function cancelRecording() {
     wantListening = false;
     if (rec) { try { rec.abort(); } catch (e) { /* not running */ } }
+    stopAudio();
     closeRecorder();
+  }
+
+  /* ---------------- Task editor (no AI) ---------------- */
+
+  const ed = $('#editor');
+  let editing = null;           // task being edited, or null for a new task
+  let edOriginal = null;
+  const radio = name => { const r = document.querySelector('input[name="' + name + '"]:checked'); return r ? r.value : ''; };
+  const setRadio = (name, value) => { document.querySelectorAll('input[name="' + name + '"]').forEach(r => { r.checked = r.value === value; }); };
+
+  function nextHalfHour() {
+    const d = new Date();
+    d.setMinutes(d.getMinutes() < 30 ? 30 : 60, 0, 0);
+    return { date: dayStr(d), time: pad(d.getHours()) + ':' + pad(d.getMinutes()) };
+  }
+
+  function showWhenFields() {
+    const w = radio('edWhen');
+    $('#edTimeFields').hidden = w !== 'time';
+    $('#edAutoFields').hidden = w !== 'auto';
+  }
+
+  function openEditor(task) {
+    editing = task || null;
+    const has = task && task.block_start;
+    const nh = nextHalfHour();
+    $('#edHeading').textContent = task ? 'Edit task' : 'New task';
+    $('#edTitle').value = task ? task.title : '';
+    $('#edDetails').value = task ? task.details : '';
+    setRadio('edArea', task ? task.area : 'personal');
+    setRadio('edWhen', task ? (has ? 'time' : 'none') : 'time');
+    $('#edDate').value = has ? task.block_start.slice(0, 10) : nh.date;
+    $('#edStart').value = has ? hm(task.block_start) : nh.time;
+    $('#edEnd').value = has ? hm(task.block_end) : addMinutesHM(nh.time, 30);
+    const len = has ? minutesBetween(task.block_start, task.block_end) : 30;
+    $('#edDuration').value = ['15', '30', '45', '60', '90', '120'].indexOf(String(len)) !== -1 ? String(len) : '30';
+    $('#edDue').value = task ? task.due_date : '';
+    $('#edError').textContent = '';
+    edOriginal = { when: radio('edWhen'), date: $('#edDate').value, start: $('#edStart').value, end: $('#edEnd').value };
+    showWhenFields();
+    if (typeof ed.showModal === 'function') ed.showModal(); else ed.setAttribute('open', '');
+    if (!task) $('#edTitle').focus();
+  }
+
+  function saveEditor() {
+    const err = $('#edError');
+    const title = $('#edTitle').value.trim();
+    if (!title) { err.textContent = 'Give the task a title.'; $('#edTitle').focus(); return; }
+    const fields = { title: title, details: $('#edDetails').value.trim(), area: radio('edArea') || 'personal', due_date: $('#edDue').value || '' };
+    const when = radio('edWhen');
+    if (when === 'time') {
+      const date = $('#edDate').value, start = $('#edStart').value;
+      let end = $('#edEnd').value;
+      if (!date || !start) { err.textContent = 'Pick a date and a start time.'; return; }
+      if (!end || end <= start) end = addMinutesHM(start, 30);
+      fields.when = 'time';
+      fields.block_start = date + ' ' + start;
+      fields.block_end = date + ' ' + end;
+      if (editing && edOriginal.when === 'time' && edOriginal.date === date && edOriginal.start === start && edOriginal.end === end) delete fields.when;
+    } else if (when === 'auto') {
+      fields.when = 'auto';
+      fields.duration = Number($('#edDuration').value) || 30;
+    } else {
+      fields.when = 'none';
+      if (editing && edOriginal.when === 'none') delete fields.when;
+    }
+
+    if (editing) {
+      const t = cache.tasks.find(x => x.id === editing.id);
+      if (t) patchTask(t, fields);
+      enqueue({ kind: 'update', id: editing.id, fields: fields });
+    } else {
+      const job = { kind: 'add', fields: fields, qid: newId() };
+      cache.tasks.push(localTask(job));
+      enqueue(job);
+    }
+    save(KEYS.cache, cache);
+    ed.close();
+    render();
+    if (!configured()) toast('Saved on this device', 'Connect the backend in settings to send it.');
+  }
+
+  /* ---------------- Camera ---------------- */
+
+  const camInput = $('#camInput');
+  const photoDlg = $('#photoDlg');
+  let pendingPhoto = null;
+  let previewUrl = '';
+
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => resolve({ img, url });
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read that photo.')); };
+      img.src = url;
+    });
+  }
+
+  function scaled(img, max) {
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const r = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * r));
+    c.height = Math.max(1, Math.round(h * r));
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  async function onPhotoChosen(file) {
+    try {
+      const { img, url } = await loadImage(file);
+      const full = await new Promise(res => scaled(img, 2000).toBlob(res, 'image/jpeg', 0.85));
+      let thumb = scaled(img, 320).toDataURL('image/jpeg', 0.6);
+      if (thumb.length > 44000) thumb = scaled(img, 220).toDataURL('image/jpeg', 0.5);
+      URL.revokeObjectURL(url);
+      if (!full) throw new Error('Could not process that photo.');
+      pendingPhoto = { blob: full, thumb: thumb, takenAt: stamp(new Date(file.lastModified || Date.now())) };
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = URL.createObjectURL(full);
+      $('#photoPreview').src = previewUrl;
+      $('#photoCaption').value = '';
+      setRadio('phArea', 'personal');
+      if (typeof photoDlg.showModal === 'function') photoDlg.showModal(); else photoDlg.setAttribute('open', '');
+    } catch (err) {
+      toast('Photo not saved', String(err && err.message || err), true);
+    }
+  }
+
+  async function savePhoto() {
+    if (!pendingPhoto) return;
+    const job = Object.assign({ kind: 'photo', caption: $('#photoCaption').value.trim(), area: radio('phArea') || 'personal' }, pendingPhoto);
+    pendingPhoto = null;
+    photoDlg.close();
+    const ok = await addToOutbox(job);
+    if (ok && (!configured() || !navigator.onLine)) toast('Photo saved on this device', 'It uploads when you are online and connected.');
   }
 
   /* ---------------- Settings ---------------- */
@@ -558,13 +991,14 @@
     $('#setUrl').value = settings.url;
     $('#setToken').value = settings.token;
     $('#setLang').value = settings.lang;
+    $('#setVoice').value = settings.voice || 'whisper';
     $('#testResult').textContent = '';
     $('#testResult').className = 'test-result';
     if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
   }
 
   function formSettings() {
-    return { url: $('#setUrl').value.trim(), token: $('#setToken').value.trim(), lang: $('#setLang').value };
+    return { url: $('#setUrl').value.trim(), token: $('#setToken').value.trim(), lang: $('#setLang').value, voice: $('#setVoice').value };
   }
 
   async function testConnection() {
@@ -591,7 +1025,13 @@
 
   $('#recBtn').addEventListener('click', () => { if (recording()) finishRecording(); else openRecorder(); });
   $('#cancelRec').addEventListener('click', cancelRecording);
-  recStatus.addEventListener('click', () => { if (recording() && !wantListening && SR) { committed = transcript.value.trim(); startListening(); } });
+  $('#typeInstead').addEventListener('click', () => {
+    if (rec) { wantListening = false; try { rec.abort(); } catch (e) { /* not running */ } }
+    stopAudio();
+    clearInterval(timer);
+    startTyping();
+  });
+  recStatus.addEventListener('click', () => { if (recording() && mode === 'chrome' && !wantListening) { committed = transcript.value.trim(); startListening(); } });
   transcript.addEventListener('input', () => {
     if (wantListening) pauseListening();
     committed = transcript.value;
@@ -600,6 +1040,7 @@
 
   $('#main').addEventListener('click', e => {
     if (e.target.closest('[data-open-settings]')) { openSettings(); return; }
+    if (e.target.closest('[data-add-task]')) { openEditor(null); return; }
 
     const fbtn = e.target.closest('[data-fact]');
     if (fbtn) {
@@ -617,14 +1058,27 @@
       return;
     }
 
+    const disc = e.target.closest('[data-discard-photo]');
+    if (disc) {
+      const qid = disc.closest('[data-local-photo]').dataset.localPhoto;
+      if (!disc.dataset.confirm) { disc.dataset.confirm = '1'; disc.textContent = 'Tap again to discard'; return; }
+      outbox = outbox.filter(j => j.qid !== qid);
+      idb.del('outbox', qid).catch(() => {});
+      render();
+      return;
+    }
+
     const note = e.target.closest('.note');
-    if (note && !e.target.closest('a')) { note.classList.toggle('open'); return; }
+    if (note && !note.classList.contains('photo') && !e.target.closest('a')) { note.classList.toggle('open'); return; }
 
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const id = btn.closest('.task').dataset.id;
+    const task = cache.tasks.find(t => t.id === id);
     const act = btn.dataset.act;
+    if (task && task._local) return;
     if (act === 'toggle') { if (expanded.has(id)) expanded.delete(id); else expanded.add(id); render(); }
+    else if (act === 'edit') openEditor(task);
     else if (act === 'done') setTaskStatus(id, 'done');
     else if (act === 'reopen') setTaskStatus(id, 'open');
     else if (act === 'delete') {
@@ -633,6 +1087,26 @@
     }
   });
 
+  // editor
+  document.querySelectorAll('input[name="edWhen"]').forEach(r => r.addEventListener('change', showWhenFields));
+  let lastStart = '';
+  $('#edStart').addEventListener('focus', () => { lastStart = $('#edStart').value; });
+  $('#edStart').addEventListener('change', () => {           // moving the start keeps the length
+    const len = Math.max(5, minutesBetween('2000-01-01 ' + (lastStart || $('#edStart').value), '2000-01-01 ' + $('#edEnd').value) || 30);
+    $('#edEnd').value = addMinutesHM($('#edStart').value, len);
+    lastStart = $('#edStart').value;
+  });
+  $('#editorForm').addEventListener('submit', e => { e.preventDefault(); saveEditor(); });
+  $('#edCancel').addEventListener('click', () => ed.close());
+
+  // camera
+  $('#camBtn').addEventListener('click', () => { camInput.value = ''; camInput.click(); });
+  camInput.addEventListener('change', () => { const f = camInput.files && camInput.files[0]; if (f) onPhotoChosen(f); });
+  $('#photoForm').addEventListener('submit', e => { e.preventDefault(); savePhoto(); });
+  $('#photoRetake').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; camInput.value = ''; camInput.click(); });
+  $('#photoCancel').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; });
+
+  // settings
   $('#noteSearch').addEventListener('input', renderNotes);
   $('#settingsBtn').addEventListener('click', openSettings);
   $('#closeSettings').addEventListener('click', () => dlg.close());
@@ -654,10 +1128,10 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finishRecording(); }
       return;
     }
-    if (!typing && !dlg.open && (e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      openRecorder();
-    }
+    const anyDialog = dlg.open || ed.open || photoDlg.open;
+    if (typing || anyDialog || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'r' || e.key === 'R') { e.preventDefault(); openRecorder(); }
+    else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openEditor(null); }
   });
 
   window.addEventListener('online', () => flush());
@@ -673,10 +1147,11 @@
 
   /* ---------------- Start ---------------- */
 
+  applyPending();
   render();
-  flush();
+  idb.all('outbox').then(items => { outbox = items || []; render(); flush(); }).catch(() => flush());
   if (new URLSearchParams(location.search).get('record') === '1') openRecorder();
 
   // Exposed for testing only.
-  window.__va = { state: () => ({ settings, cache, queue, failed }), render, flush };
+  window.__va = { state: () => ({ settings, cache, queue, failed, outbox }), render, flush };
 })();

@@ -68,12 +68,21 @@
     </button>
   </nav>
 
+  <button id="camBtn" class="cam" type="button" aria-label="Take a photo">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4Z"/><circle cx="12" cy="13" r="3.6"/></svg>
+  </button>
+  <input id="camInput" type="file" accept="image/*" capture="environment" hidden>
+
   <!-- Recording sheet -->
   <div id="sheet" class="sheet" hidden>
     <div class="sheet-head">
       <button id="recStatus" class="rec-status" type="button">Listening</button>
-      <button id="cancelRec" class="text-btn" type="button">Cancel</button>
+      <div>
+        <button id="typeInstead" class="text-btn" type="button">Type instead</button>
+        <button id="cancelRec" class="text-btn" type="button">Cancel</button>
+      </div>
     </div>
+    <div id="meter" class="meter" hidden><i></i></div>
     <label class="visually-hidden" for="transcript">What you said</label>
     <textarea id="transcript" class="transcript" rows="6" placeholder="Start talking. Say tasks, deadlines, reminders or ideas."></textarea>
     <p id="recHint" class="rec-hint">Tap the red button again to save.</p>
@@ -89,7 +98,13 @@
       <label>Token
         <input id="setToken" type="text" placeholder="From the setup log" autocomplete="off" required>
       </label>
-      <label>Speech language
+      <label>Voice recognition
+        <select id="setVoice">
+          <option value="whisper">Whisper on my PC (most accurate)</option>
+          <option value="chrome">Chrome (instant, less accurate)</option>
+        </select>
+      </label>
+      <label>Speech language (Chrome only)
         <select id="setLang">
           <option value="en-GB">English (UK)</option>
           <option value="en-US">English (US)</option>
@@ -105,6 +120,73 @@
         <button id="saveSettings" type="submit" class="primary">Save</button>
       </div>
       <button id="closeSettings" type="button" class="text-btn close">Close</button>
+    </form>
+  </dialog>
+
+  <!-- Task editor: add or change a task by hand, no AI -->
+  <dialog id="editor" class="settings editor">
+    <form id="editorForm" novalidate>
+      <h2 id="edHeading">Edit task</h2>
+      <label>Title
+        <input id="edTitle" type="text" maxlength="300" autocomplete="off">
+      </label>
+      <label>Notes
+        <textarea id="edDetails" rows="3" maxlength="2000"></textarea>
+      </label>
+      <fieldset class="seg">
+        <legend>Area</legend>
+        <label><input type="radio" name="edArea" value="work"><span>Work</span></label>
+        <label><input type="radio" name="edArea" value="personal"><span>Personal</span></label>
+      </fieldset>
+      <fieldset class="seg">
+        <legend>Time block</legend>
+        <label><input type="radio" name="edWhen" value="time"><span>Set a time</span></label>
+        <label><input type="radio" name="edWhen" value="auto"><span>Find a slot</span></label>
+        <label><input type="radio" name="edWhen" value="none"><span>No time</span></label>
+      </fieldset>
+      <div id="edTimeFields" class="row3">
+        <label>Date <input id="edDate" type="date"></label>
+        <label>From <input id="edStart" type="time" step="300"></label>
+        <label>To <input id="edEnd" type="time" step="300"></label>
+      </div>
+      <div id="edAutoFields" hidden>
+        <label>Length
+          <select id="edDuration">
+            <option value="15">15 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option>
+            <option value="60">1 hour</option><option value="90">1.5 hours</option><option value="120">2 hours</option>
+          </select>
+        </label>
+        <p class="hint">Goes into the first free gap in your calendar before the deadline.</p>
+      </div>
+      <label>Deadline (optional)
+        <input id="edDue" type="date">
+      </label>
+      <p id="edError" class="test-result bad" role="alert"></p>
+      <div class="form-actions">
+        <button id="edCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Photo: preview and caption -->
+  <dialog id="photoDlg" class="settings photo-dlg">
+    <form id="photoForm">
+      <h2>Save photo</h2>
+      <img id="photoPreview" class="photo-preview" alt="The photo you just took">
+      <label>Caption (optional)
+        <textarea id="photoCaption" rows="2" maxlength="1000" placeholder="What is this? Your keyboard's mic can dictate it."></textarea>
+      </label>
+      <fieldset class="seg">
+        <legend>Area</legend>
+        <label><input type="radio" name="phArea" value="work"><span>Work</span></label>
+        <label><input type="radio" name="phArea" value="personal"><span>Personal</span></label>
+      </fieldset>
+      <div class="form-actions">
+        <button id="photoCancel" type="button" class="text-btn">Cancel</button>
+        <button id="photoRetake" type="button" class="secondary">Retake</button>
+        <button type="submit" class="primary">Save photo</button>
+      </div>
     </form>
   </dialog>
 
