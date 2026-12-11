@@ -14,7 +14,8 @@
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } };
 
   let settings = Object.assign({ url: '', token: '', lang: 'en-GB', voice: 'whisper' }, load(KEYS.settings, {}));
-  let cache = Object.assign({ tasks: [], notes: [], photos: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
+  let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
+  let noteFilter = 'all';                 // 'all', '' (no category) or a category name
   let queue = load(KEYS.queue, []);        // small text jobs: capture, status, update, add
   let failed = load(KEYS.failed, []);
   let outbox = [];                         // photos and voice recordings, kept in IndexedDB
@@ -159,6 +160,9 @@
     if (job.kind === 'status') return api('status', { id: job.id, status: job.status });
     if (job.kind === 'update') return api('update', { id: job.id, fields: job.fields });
     if (job.kind === 'add') return api('add', { clientId: job.qid, fields: job.fields });
+    if (job.kind === 'note_add') return api('note_add', { clientId: job.qid, fields: job.fields });
+    if (job.kind === 'note_update') return api('note_update', { id: job.id, fields: job.fields });
+    if (job.kind === 'category') return api('category', { op: job.op, id: job.id, name: job.name, aliases: job.aliases });
     return Promise.reject(new Error('Unknown job'));
   }
 
@@ -244,7 +248,7 @@
     updateSyncState();
     try {
       const data = await api('sync');
-      cache = { tasks: data.tasks || [], notes: data.notes || [], photos: data.photos || [], pending: data.pending || [],
+      cache = { tasks: data.tasks || [], notes: data.notes || [], categories: data.categories || [], photos: data.photos || [], pending: data.pending || [],
                 workerSeen: data.workerSeen || '', aiMode: data.aiMode || '', syncedAt: stamp(new Date()) };
       applyPending();
       save(KEYS.cache, cache);
@@ -282,8 +286,91 @@
         if (t) patchTask(t, j.fields);
       } else if (j.kind === 'add' && !cache.tasks.some(t => t.id === 'local-' + j.qid)) {
         cache.tasks.push(localTask(j));
+      } else if (j.kind === 'note_add' && !cache.notes.some(n => n.id === 'local-' + j.qid)) {
+        cache.notes.unshift(localNote(j));
+      } else if (j.kind === 'note_update') {
+        const n = cache.notes.find(x => x.id === j.id);
+        if (n) patchNote(n, j.fields);
+      } else if (j.kind === 'category') {
+        applyCategoryLocally(j);
       }
     });
+    recountCategories();
+  }
+
+  /* ---------------- Categories (same matching rules as the backend) ---------------- */
+
+  const CAT_STOP = ['the', 'my', 'a', 'an', 'of', 'and', 'for', 'to'];
+  const catWords = s => {
+    const w = String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+    const kept = w.filter(x => CAT_STOP.indexOf(x) === -1);
+    return kept.length ? kept : w;
+  };
+  const singulars = w => {
+    if (w.length <= 3) return [w];
+    if (/ies$/.test(w)) return [w, w.slice(0, -3) + 'y', w.slice(0, -1)];
+    if (/es$/.test(w)) return [w, w.slice(0, -2), w.slice(0, -1)];
+    if (/s$/.test(w) && !/(ss|us|is)$/.test(w)) return [w, w.slice(0, -1)];
+    return [w];
+  };
+  const catVariants = s => {
+    const w = catWords(s);
+    if (!w.length) return [];
+    const head = w.slice(0, -1);
+    return singulars(w[w.length - 1]).map(l => head.concat([l]).join(' ')).concat([w.map(x => singulars(x).slice(-1)[0]).join(' ')]);
+  };
+  function findCategory(name) {
+    const want = catVariants(name);
+    if (!want.length) return null;
+    return (cache.categories || []).find(c => [c.name].concat(String(c.aliases || '').split(/\s*,\s*/).filter(Boolean))
+      .some(t => catVariants(t).some(v => want.indexOf(v) !== -1))) || null;
+  }
+  const niceName = s => { const t = String(s || '').trim().replace(/\s+/g, ' ').slice(0, 60); return t ? t.charAt(0).toUpperCase() + t.slice(1) : ''; };
+
+  function recountCategories() {
+    (cache.categories || []).forEach(c => { c.count = cache.notes.filter(n => n.category === c.name).length || c.count || 0; });
+  }
+
+  function applyCategoryLocally(j) {
+    const cats = cache.categories || (cache.categories = []);
+    if (j.op === 'create') {
+      if (!findCategory(j.name) && !cats.some(c => c.id === 'local-' + j.qid)) cats.push({ id: 'local-' + j.qid, name: niceName(j.name), aliases: j.aliases || '', count: 0, _local: true });
+    } else if (j.op === 'update') {
+      const c = cats.find(x => x.id === j.id);
+      if (!c) return;
+      const target = cats.find(x => x.id !== c.id && catVariants(x.name).some(v => catVariants(j.name).indexOf(v) !== -1));
+      const newName = target ? target.name : niceName(j.name);
+      cache.notes.forEach(n => { if (n.category === c.name) n.category = newName; });
+      if (target) cache.categories = cats.filter(x => x.id !== c.id);
+      else { c.name = newName; c.aliases = j.aliases || ''; }
+    } else if (j.op === 'delete') {
+      const c = cats.find(x => x.id === j.id);
+      if (!c) return;
+      cache.notes.forEach(n => { if (n.category === c.name) n.category = ''; });
+      cache.categories = cats.filter(x => x.id !== j.id);
+    }
+  }
+
+  function categoryJob(op, fields) {
+    const job = Object.assign({ kind: 'category', op: op, qid: newId() }, fields);
+    applyCategoryLocally(job);
+    recountCategories();
+    save(KEYS.cache, cache);
+    enqueue(job);
+    render();
+  }
+
+  function patchNote(n, f) {
+    ['title', 'body', 'area'].forEach(k => { if (k in f) n[k] = f[k]; });
+    if ('category' in f) { const c = f.category ? findCategory(f.category) : null; n.category = c ? c.name : niceName(f.category); }
+  }
+
+  function localNote(job) {
+    const n = { id: 'local-' + job.qid, created: stamp(new Date()), title: '', body: '', area: 'personal', tags: [], url: '', category: '', _local: true };
+    patchNote(n, job.fields);
+    if (!n.title) n.title = String(n.body).slice(0, 60) || 'Note';
+    return n;
   }
 
   function setTaskStatus(id, status) {
@@ -339,7 +426,8 @@
       if (r.kind === 'queued') toast('Saved for later', 'It will be sorted when your PC is on.');
       else if (r.kind === 'task') toast('Task added: ' + r.title, (whenTxt || 'Backlog') + '.' + extra);
       else if (r.kind === 'rescheduled') toast('Moved: ' + r.title, whenTxt + '.' + extra);
-      else if (r.kind === 'note') toast('Note saved: ' + r.title, (r.tags || []).map(x => '#' + x).join(' '));
+      else if (r.kind === 'note') toast('Note saved: ' + r.title, (r.category ? 'In ' + r.category + '. ' : '') + (r.tags || []).map(x => '#' + x).join(' '));
+      else if (r.kind === 'category') toast('Category: ' + r.title, r.message || '');
       else if (r.kind === 'completed') toast('Marked done: ' + r.title, '');
       else if (r.kind === 'cancelled') toast('Removed: ' + r.title, '');
       else if (r.kind === 'unclear') toast('Not sure what you meant', r.title + '. ' + (r.message || ''), true);
@@ -492,13 +580,27 @@
       '</div></article>';
   }
 
+  function renderCategoryChips() {
+    const cats = cache.categories || [];
+    const none = cache.notes.filter(n => !n.category).length;
+    if (noteFilter !== 'all' && noteFilter !== '' && !cats.some(c => c.name === noteFilter)) noteFilter = 'all';
+    const chip = (value, label, count) => '<button type="button" class="chip" data-filter="' + esc(value) + '" aria-pressed="' + (noteFilter === value) + '">' +
+      esc(label) + (count !== null ? ' <span>' + count + '</span>' : '') + '</button>';
+    $('#catChips').innerHTML = chip('all', 'All', null) +
+      cats.map(c => chip(c.name, c.name, c.count || 0)).join('') +
+      (cats.length ? chip('', 'No category', none) : '');
+  }
+
   function renderNotes() {
+    renderCategoryChips();
     const q = $('#noteSearch').value.trim().toLowerCase();
     const match = s => !q || String(s).toLowerCase().indexOf(q) !== -1;
+    const inFilter = n => noteFilter === 'all' || (n.category || '') === noteFilter;
+    const photosToo = noteFilter === 'all';
     const items = []
-      .concat(cache.notes.filter(n => match(n.title + ' ' + n.body + ' ' + (n.tags || []).join(' '))).map(n => ({ type: 'note', at: n.created, n })))
-      .concat((cache.photos || []).filter(p => match(p.caption)).map(p => ({ type: 'photo', at: p.created, n: p })))
-      .concat(outbox.filter(j => j.kind === 'photo' && match(j.caption)).map(j => ({ type: 'local', at: j.takenAt, n: j })))
+      .concat(cache.notes.filter(n => inFilter(n) && match(n.title + ' ' + n.body + ' ' + (n.tags || []).join(' ') + ' ' + (n.category || ''))).map(n => ({ type: 'note', at: n.created, n })))
+      .concat(photosToo ? (cache.photos || []).filter(p => match(p.caption)).map(p => ({ type: 'photo', at: p.created, n: p })) : [])
+      .concat(photosToo ? outbox.filter(j => j.kind === 'photo' && match(j.caption)).map(j => ({ type: 'local', at: j.takenAt, n: j })) : [])
       .sort((a, b) => String(b.at).localeCompare(String(a.at)));
     const nPhotos = (cache.photos || []).length + outbox.filter(j => j.kind === 'photo').length;
     $('#dayTitle').textContent = 'Notes';
@@ -509,17 +611,21 @@
       if (it.type === 'photo') return photoItem(it.n, false);
       if (it.type === 'local') return photoItem(it.n, true);
       const n = it.n;
-      return '<article class="note" data-note="' + esc(n.id) + '">' +
+      return '<article class="note' + (expandedNotes.has(n.id) ? ' open' : '') + '" data-note="' + esc(n.id) + '">' +
+        (n.category ? '<span class="cat-label">' + esc(n.category) + '</span>' : '') +
         '<h3>' + esc(n.title) + '</h3>' +
-        '<p class="meta">' + esc(relDay(n.created)) + ' ' + esc(hm(n.created)) + ', <span class="area-' + esc(n.area) + '">' +
+        '<p class="meta">' + (n._local ? 'Saving, ' : '') + esc(relDay(n.created)) + ' ' + esc(hm(n.created)) + ', <span class="area-' + esc(n.area) + '">' +
           (n.area === 'work' ? 'Work' : 'Personal') + '</span>' +
           ((n.tags || []).length ? ', ' + (n.tags || []).map(x => '#' + esc(x)).join(' ') : '') + '</p>' +
-        '<p>' + esc(n.body) + '</p>' +
-        (n.url ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">Open in Drive</a>' : '') +
+        '<p class="note-body">' + esc(n.body) + '</p>' +
+        '<div class="note-actions">' +
+          (n.url ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">Open in Drive</a>' : '') +
+          (n._local ? '' : '<button class="pill" type="button" data-edit-note>Edit</button>') +
+        '</div>' +
       '</article>';
     }).join('')
-      : '<div class="empty"><strong>' + (q ? 'Nothing matches' : 'No notes yet') + '</strong>' +
-        (q ? 'Try another word.' : 'Say an idea after tapping the red button, or take a photo with the camera button.') + '</div>';
+      : '<div class="empty"><strong>' + (q ? 'Nothing matches' : noteFilter !== 'all' ? 'Nothing in this category yet' : 'No notes yet') + '</strong>' +
+        (q ? 'Try another word.' : 'Say an idea after tapping the red button, write one with "Add a note", or take a photo.') + '</div>';
     loadThumbs();
   }
 
@@ -983,6 +1089,86 @@
     if (ok && (!configured() || !navigator.onLine)) toast('Photo saved on this device', 'It uploads when you are online and connected.');
   }
 
+  /* ---------------- Note editor (no AI) ---------------- */
+
+  const expandedNotes = new Set();
+  const noteDlg = $('#noteDlg');
+  let editingNote = null;
+
+  function fillCategoryList() {
+    $('#catOptions').innerHTML = (cache.categories || []).map(c => '<option value="' + esc(c.name) + '">').join('');
+  }
+
+  function openNoteEditor(note) {
+    editingNote = note || null;
+    fillCategoryList();
+    $('#noteHeading').textContent = note ? 'Edit note' : 'New note';
+    $('#noteTitle').value = note ? note.title : '';
+    $('#noteBody').value = note ? note.body : '';
+    setRadio('noteArea', note ? note.area : 'personal');
+    $('#noteCat').value = note ? (note.category || '') : (noteFilter !== 'all' ? noteFilter : '');
+    $('#noteError').textContent = '';
+    showCatHint();
+    if (typeof noteDlg.showModal === 'function') noteDlg.showModal(); else noteDlg.setAttribute('open', '');
+    if (!note) $('#noteTitle').focus();
+  }
+
+  function showCatHint() {
+    const v = $('#noteCat').value.trim();
+    const c = v ? findCategory(v) : null;
+    $('#catHint').textContent = !v ? 'Optional. Pick one, or type a new name to create it.'
+      : c ? (c.name === v ? 'Existing category.' : 'Goes into your existing category "' + c.name + '".')
+      : 'New category "' + niceName(v) + '" will be created.';
+  }
+
+  function saveNote() {
+    const title = $('#noteTitle').value.trim();
+    const body = $('#noteBody').value.trim();
+    if (!title && !body) { $('#noteError').textContent = 'Write a title or some text.'; return; }
+    const fields = { title: title || body.slice(0, 60), body: body, area: radio('noteArea') || 'personal', category: $('#noteCat').value.trim() };
+    if (fields.category && !findCategory(fields.category)) {
+      applyCategoryLocally({ op: 'create', name: fields.category, qid: newId() });
+    }
+    if (editingNote) {
+      const n = cache.notes.find(x => x.id === editingNote.id);
+      if (n) patchNote(n, fields);
+      enqueue({ kind: 'note_update', id: editingNote.id, fields: fields });
+    } else {
+      const job = { kind: 'note_add', fields: fields, qid: newId() };
+      cache.notes.unshift(localNote(job));
+      enqueue(job);
+    }
+    recountCategories();
+    save(KEYS.cache, cache);
+    noteDlg.close();
+    render();
+  }
+
+  /* ---------------- Manage categories ---------------- */
+
+  const catDlg = $('#catDlg');
+
+  function renderCategoryManager() {
+    const cats = cache.categories || [];
+    $('#catRows').innerHTML = cats.length ? cats.map(c =>
+      '<div class="cat-row" data-cat="' + esc(c.id) + '">' +
+        '<label>Name <input class="cat-name" type="text" value="' + esc(c.name) + '" maxlength="60"' + (c._local ? ' disabled' : '') + '></label>' +
+        '<label>Also matches <input class="cat-aliases" type="text" value="' + esc(c.aliases || '') + '" placeholder="e.g. reading, novels"' + (c._local ? ' disabled' : '') + '></label>' +
+        '<p class="hint">' + (c._local ? 'Saving…' : (c.count || 0) + (c.count === 1 ? ' note' : ' notes')) + '</p>' +
+        (c._local ? '' : '<div class="row-actions"><button class="pill" type="button" data-cat-save>Save</button>' +
+          '<button class="pill danger" type="button" data-cat-delete>Delete</button></div>') +
+      '</div>').join('')
+      : '<p class="hint">No categories yet. Add your first one below.</p>';
+  }
+
+  function openCategoryManager() {
+    renderCategoryManager();
+    $('#newCatName').value = '';
+    $('#newCatAliases').value = '';
+    $('#newCatHint').textContent = '';
+    if (typeof catDlg.showModal === 'function') catDlg.showModal(); else catDlg.setAttribute('open', '');
+  }
+
   /* ---------------- Settings ---------------- */
 
   const dlg = $('#settings');
@@ -1068,8 +1254,20 @@
       return;
     }
 
+    const chip = e.target.closest('[data-filter]');
+    if (chip) { noteFilter = chip.dataset.filter; renderNotes(); return; }
+    if (e.target.closest('[data-add-note]')) { openNoteEditor(null); return; }
+    if (e.target.closest('[data-manage-cats]')) { openCategoryManager(); return; }
+    const editNote = e.target.closest('[data-edit-note]');
+    if (editNote) { openNoteEditor(cache.notes.find(n => n.id === editNote.closest('[data-note]').dataset.note)); return; }
+
     const note = e.target.closest('.note');
-    if (note && !note.classList.contains('photo') && !e.target.closest('a')) { note.classList.toggle('open'); return; }
+    if (note && !note.classList.contains('photo') && !e.target.closest('a')) {
+      const id = note.dataset.note;
+      if (expandedNotes.has(id)) expandedNotes.delete(id); else expandedNotes.add(id);
+      note.classList.toggle('open');
+      return;
+    }
 
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
@@ -1106,6 +1304,43 @@
   $('#photoRetake').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; camInput.value = ''; camInput.click(); });
   $('#photoCancel').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; });
 
+  // notes and categories
+  $('#noteCat').addEventListener('input', showCatHint);
+  $('#noteForm').addEventListener('submit', e => { e.preventDefault(); saveNote(); });
+  $('#noteCancel').addEventListener('click', () => noteDlg.close());
+  $('#catClose').addEventListener('click', () => catDlg.close());
+  $('#newCatName').addEventListener('input', () => {
+    const v = $('#newCatName').value.trim();
+    const c = v ? findCategory(v) : null;
+    $('#newCatHint').textContent = c ? 'You already have "' + c.name + '". Similar names go there.' : '';
+  });
+  $('#newCatForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const name = $('#newCatName').value.trim();
+    if (!name) return;
+    if (findCategory(name)) { $('#newCatHint').textContent = 'You already have "' + findCategory(name).name + '".'; return; }
+    categoryJob('create', { name: name, aliases: $('#newCatAliases').value.trim() });
+    $('#newCatName').value = '';
+    $('#newCatAliases').value = '';
+    renderCategoryManager();
+  });
+  $('#catRows').addEventListener('click', e => {
+    const row = e.target.closest('[data-cat]');
+    if (!row) return;
+    const id = row.dataset.cat;
+    if (e.target.closest('[data-cat-save]')) {
+      const name = row.querySelector('.cat-name').value.trim();
+      if (!name) return;
+      categoryJob('update', { id: id, name: name, aliases: row.querySelector('.cat-aliases').value.trim() });
+      renderCategoryManager();
+    } else if (e.target.closest('[data-cat-delete]')) {
+      const b = e.target.closest('[data-cat-delete]');
+      if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again: notes are kept, without category'; return; }
+      categoryJob('delete', { id: id });
+      renderCategoryManager();
+    }
+  });
+
   // settings
   $('#noteSearch').addEventListener('input', renderNotes);
   $('#settingsBtn').addEventListener('click', openSettings);
@@ -1128,7 +1363,7 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finishRecording(); }
       return;
     }
-    const anyDialog = dlg.open || ed.open || photoDlg.open;
+    const anyDialog = dlg.open || ed.open || photoDlg.open || noteDlg.open || catDlg.open;
     if (typing || anyDialog || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'r' || e.key === 'R') { e.preventDefault(); openRecorder(); }
     else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openEditor(null); }

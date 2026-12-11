@@ -38,6 +38,11 @@
         <span class="visually-hidden">Search notes</span>
         <input id="noteSearch" type="search" placeholder="Search notes">
       </label>
+      <div id="catChips" class="chips" role="group" aria-label="Filter by category"></div>
+      <div class="note-tools">
+        <button class="pill" type="button" data-add-note>Add a note</button>
+        <button class="text-btn" type="button" data-manage-cats>Manage categories</button>
+      </div>
       <div id="notesList"></div>
     </section>
     <section id="view-review" class="view" aria-label="Review" hidden></section>
@@ -188,6 +193,51 @@
         <button type="submit" class="primary">Save photo</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Note editor: write or change a note by hand -->
+  <dialog id="noteDlg" class="settings">
+    <form id="noteForm" novalidate>
+      <h2 id="noteHeading">New note</h2>
+      <label>Title
+        <input id="noteTitle" type="text" maxlength="300" autocomplete="off">
+      </label>
+      <label>Text
+        <textarea id="noteBody" rows="6"></textarea>
+      </label>
+      <label>Category
+        <input id="noteCat" type="text" list="catOptions" maxlength="60" autocomplete="off" placeholder="e.g. Books">
+        <datalist id="catOptions"></datalist>
+      </label>
+      <p id="catHint" class="hint"></p>
+      <fieldset class="seg">
+        <legend>Area</legend>
+        <label><input type="radio" name="noteArea" value="work"><span>Work</span></label>
+        <label><input type="radio" name="noteArea" value="personal"><span>Personal</span></label>
+      </fieldset>
+      <p id="noteError" class="test-result bad" role="alert"></p>
+      <div class="form-actions">
+        <button id="noteCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Manage categories -->
+  <dialog id="catDlg" class="settings">
+    <div class="cat-manager">
+      <h2>Categories</h2>
+      <p class="hint">Each category is a folder in Drive, under Voice Assistant/Notes. Similar words land in the same one: book and books, finance and finances. Renaming a category to one you already have merges them.</p>
+      <div id="catRows"></div>
+      <form id="newCatForm" class="new-cat">
+        <h3>New category</h3>
+        <label>Name <input id="newCatName" type="text" maxlength="60" autocomplete="off" placeholder="e.g. Books"></label>
+        <label>Also matches (optional) <input id="newCatAliases" type="text" placeholder="e.g. reading, novels"></label>
+        <p id="newCatHint" class="hint"></p>
+        <div class="form-actions"><button type="submit" class="primary">Add category</button></div>
+      </form>
+      <button id="catClose" type="button" class="text-btn close">Close</button>
+    </div>
   </dialog>
 
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>

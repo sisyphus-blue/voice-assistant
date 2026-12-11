@@ -406,3 +406,34 @@ body.recording .cam { display: none; }
 .note.photo .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .note.photo .photo-text { min-width: 0; }
 .note.photo .pill { margin-top: 6px; }
+
+/* ---------- Note categories ---------- */
+
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 14px 0 4px; scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none; border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+  border-radius: 999px; padding: 8px 14px; font-size: var(--step--1); white-space: nowrap;
+}
+.chip span { color: var(--muted); margin-left: 2px; font-variant-numeric: tabular-nums; }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 700; }
+.chip[aria-pressed="true"] span { color: inherit; opacity: 0.75; }
+.note-tools { display: flex; align-items: center; justify-content: space-between; margin: 10px 0 2px; }
+.cat-label {
+  display: inline-block; margin-bottom: 4px; padding: 2px 9px; border-radius: 999px;
+  font-size: 0.75rem; font-weight: 700; color: var(--work); background: color-mix(in srgb, var(--work) 12%, transparent);
+}
+.note .note-actions { display: flex; align-items: center; gap: 14px; margin-top: 8px; }
+.note .note-actions .pill { display: none; }
+.note.open .note-actions .pill { display: inline-block; }
+.cat-manager { padding: 22px; display: grid; gap: 14px; position: relative; }
+.cat-manager h2 { margin: 0; font-size: var(--step-1); }
+.cat-manager h3 { margin: 0; font-size: var(--step-0); }
+.cat-manager label { display: grid; gap: 6px; font-size: var(--step--1); font-weight: 700; }
+.cat-manager input {
+  font-weight: 400; font-size: var(--step-0); padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--paper);
+}
+.cat-row { display: grid; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.cat-row .hint { margin: 0; }
+.new-cat { display: grid; gap: 10px; padding-top: 4px; }

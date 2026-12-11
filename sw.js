@@ -1,5 +1,5 @@
 // Offline cache for the app itself. Your data never goes through here.
-const CACHE = 'voice-assistant-v2';
+const CACHE = 'voice-assistant-v3';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
                'icons/icon-192.png', 'icons/icon-512.png'];
 
