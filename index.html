@@ -41,7 +41,10 @@
       <div id="catChips" class="chips" role="group" aria-label="Filter by category"></div>
       <div class="note-tools">
         <button class="pill" type="button" data-add-note>Add a note</button>
-        <button class="text-btn" type="button" data-manage-cats>Manage categories</button>
+        <span>
+          <button class="text-btn" type="button" data-select-mode="notes">Select</button>
+          <button class="text-btn" type="button" data-manage-cats>Categories</button>
+        </span>
       </div>
       <div id="notesList"></div>
     </section>
@@ -119,6 +122,7 @@
           <option value="bn-IN">বাংলা</option>
         </select>
       </label>
+      <button id="openReminders" type="button" class="secondary">Reminder setup</button>
       <p id="testResult" class="test-result" role="status"></p>
       <div class="form-actions">
         <button id="testBtn" type="button" class="secondary">Test connection</button>
@@ -147,7 +151,7 @@
         <legend>Time block</legend>
         <label><input type="radio" name="edWhen" value="time"><span>Set a time</span></label>
         <label><input type="radio" name="edWhen" value="auto"><span>Find a slot</span></label>
-        <label><input type="radio" name="edWhen" value="none"><span>No time</span></label>
+        <label><input type="radio" name="edWhen" value="none"><span>No time limit</span></label>
       </fieldset>
       <div id="edTimeFields" class="row3">
         <label>Date <input id="edDate" type="date"></label>
@@ -163,6 +167,14 @@
         </label>
         <p class="hint">Goes into the first free gap in your calendar before the deadline.</p>
       </div>
+      <fieldset class="seg">
+        <legend>Reminders</legend>
+        <label><input type="radio" name="edLevel" value="quiet"><span>Quiet</span></label>
+        <label><input type="radio" name="edLevel" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="edLevel" value="important"><span>Important</span></label>
+        <label><input type="radio" name="edLevel" value="event"><span>Big event</span></label>
+      </fieldset>
+      <p id="edLevelText" class="hint"></p>
       <label>Deadline (optional)
         <input id="edDue" type="date">
       </label>
@@ -217,6 +229,7 @@
       </fieldset>
       <p id="noteError" class="test-result bad" role="alert"></p>
       <div class="form-actions">
+        <button id="noteDelete" type="button" class="text-btn danger-text" hidden>Delete note</button>
         <button id="noteCancel" type="button" class="secondary">Cancel</button>
         <button type="submit" class="primary">Save</button>
       </div>
@@ -239,6 +252,37 @@
       <button id="catClose" type="button" class="text-btn close">Close</button>
     </div>
   </dialog>
+
+  <!-- Move selected notes to a category -->
+  <dialog id="moveDlg" class="settings">
+    <form id="moveForm" novalidate>
+      <h2>Move to category</h2>
+      <label>Category
+        <input id="moveCat" type="text" list="catOptions" maxlength="60" autocomplete="off" placeholder="e.g. Books">
+      </label>
+      <p id="moveHint" class="hint"></p>
+      <div class="form-actions">
+        <button id="moveCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary">Move</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Reminder setup: what each level means -->
+  <dialog id="remDlg" class="settings">
+    <form id="remForm" novalidate>
+      <h2>Reminder setup</h2>
+      <p class="hint">Every task has a level. Pick one when you edit a task, or just say it: "big meeting", "important", "no reminder".</p>
+      <div id="remLevels"></div>
+      <div class="form-actions">
+        <button id="remCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Action bar while selecting several items -->
+  <div id="selBar" class="sel-bar" hidden></div>
 
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 

@@ -16,6 +16,8 @@
   let settings = Object.assign({ url: '', token: '', lang: 'en-GB', voice: 'whisper' }, load(KEYS.settings, {}));
   let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
   let noteFilter = 'all';                 // 'all', '' (no category) or a category name
+  let selecting = null;                   // null, 'tasks' or 'notes': choosing several items at once
+  const selected = new Set();
   let queue = load(KEYS.queue, []);        // small text jobs: capture, status, update, add
   let failed = load(KEYS.failed, []);
   let outbox = [];                         // photos and voice recordings, kept in IndexedDB
@@ -163,6 +165,9 @@
     if (job.kind === 'note_add') return api('note_add', { clientId: job.qid, fields: job.fields });
     if (job.kind === 'note_update') return api('note_update', { id: job.id, fields: job.fields });
     if (job.kind === 'category') return api('category', { op: job.op, id: job.id, name: job.name, aliases: job.aliases });
+    if (job.kind === 'note_delete') return api('note_delete', { id: job.id });
+    if (job.kind === 'reminders') return api('reminders_set', { profiles: job.profiles });
+    if (job.kind === 'photo_delete') return api('photo_delete', { id: job.id });
     return Promise.reject(new Error('Unknown job'));
   }
 
@@ -249,6 +254,7 @@
     try {
       const data = await api('sync');
       cache = { tasks: data.tasks || [], notes: data.notes || [], categories: data.categories || [], photos: data.photos || [], pending: data.pending || [],
+                reminderProfiles: data.reminderProfiles || cache.reminderProfiles || null,
                 workerSeen: data.workerSeen || '', aiMode: data.aiMode || '', syncedAt: stamp(new Date()) };
       applyPending();
       save(KEYS.cache, cache);
@@ -263,15 +269,36 @@
 
   /* Changes made on this device that the backend has not confirmed yet. */
   function patchTask(t, f) {
-    ['title', 'details', 'area', 'due_date'].forEach(k => { if (k in f) t[k] = f[k]; });
+    ['title', 'details', 'area', 'due_date', 'importance'].forEach(k => { if (k in f) t[k] = f[k]; });
     if (f.when === 'time') { t.block_start = f.block_start; t.block_end = f.block_end; t._finding = false; }
     else if (f.when === 'none') { t.block_start = ''; t.block_end = ''; t._finding = false; }
     else if (f.when === 'auto') t._finding = true;
   }
 
+  /* ---------------- Reminder levels ---------------- */
+
+  const LEVELS = [['quiet', 'Quiet'], ['normal', 'Normal'], ['important', 'Important'], ['event', 'Big event']];
+  const DEFAULT_PROFILES = {
+    quiet: { daysBefore: 0, daysAt: '09:00', morning: '', before: null },
+    normal: { daysBefore: 0, daysAt: '09:00', morning: '', before: 15 },
+    important: { daysBefore: 0, daysAt: '09:00', morning: '07:30', before: 30 },
+    event: { daysBefore: 2, daysAt: '09:00', morning: '07:30', before: 60 },
+  };
+  const profiles = () => Object.assign({}, DEFAULT_PROFILES, cache.reminderProfiles || {});
+  const minText = m => m === 0 ? 'at the start' : m % 1440 === 0 ? (m / 1440) + (m === 1440 ? ' day' : ' days') + ' before'
+    : m % 60 === 0 ? (m / 60) + (m === 60 ? ' hour' : ' hours') + ' before' : m + ' minutes before';
+  function ruleText(r) {
+    const parts = [];
+    if (r.daysBefore > 0) parts.push(r.daysBefore + (r.daysBefore === 1 ? ' day' : ' days') + ' before at ' + r.daysAt);
+    if (r.morning) parts.push('on the day at ' + r.morning);
+    if (r.before !== null && r.before !== undefined && r.before !== '') parts.push(minText(Number(r.before)));
+    return parts.length ? 'Alerts ' + parts.join(', ') + '.' : 'No alerts.';
+  }
+  const levelName = l => (LEVELS.find(x => x[0] === l) || LEVELS[1])[1];
+
   function localTask(job) {
     const t = { id: 'local-' + job.qid, created: stamp(new Date()), title: '', details: '', area: 'personal', status: 'open',
-                due_date: '', block_start: '', block_end: '', completed_at: '', _local: true };
+                due_date: '', block_start: '', block_end: '', completed_at: '', importance: 'normal', _local: true };
     patchTask(t, job.fields);
     return t;
   }
@@ -293,6 +320,12 @@
         if (n) patchNote(n, j.fields);
       } else if (j.kind === 'category') {
         applyCategoryLocally(j);
+      } else if (j.kind === 'reminders') {
+        cache.reminderProfiles = j.profiles;
+      } else if (j.kind === 'note_delete') {
+        cache.notes = cache.notes.filter(n => n.id !== j.id);
+      } else if (j.kind === 'photo_delete') {
+        cache.photos = (cache.photos || []).filter(p => p.id !== j.id);
       }
     });
     recountCategories();
@@ -459,11 +492,14 @@
       meta.push('<span class="' + (late ? 'due-late' : '') + '">Due ' + esc(relDayLower(t.due_date)) + '</span>');
     }
     if (done && t.completed_at) meta.push('Done ' + esc(hm(t.completed_at)));
-    const isOpen = expanded.has(t.id) && !t._local;
-    return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + '" data-id="' + esc(t.id) + '">' +
+    if (!done && (t.importance === 'important' || t.importance === 'event')) meta.unshift('<span class="lvl lvl-' + t.importance + '">' + levelName(t.importance) + '</span>');
+    if (!done && t.importance === 'quiet' && t.block_start) meta.push('no alerts');
+    const isOpen = expanded.has(t.id) && !t._local && !selecting;
+    const sel = selecting === 'tasks' && !t._local;
+    return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + (sel && selected.has(t.id) ? ' selected' : '') + '" data-id="' + esc(t.id) + '">' +
       '<div class="time">' + time + '</div>' +
       '<div class="body">' +
-        '<button class="title" type="button" data-act="toggle" aria-expanded="' + isOpen + '">' + esc(t.title) + '</button>' +
+        '<button class="title" type="button" data-act="' + (sel ? 'select' : 'toggle') + '" aria-expanded="' + isOpen + '">' + esc(t.title) + '</button>' +
         (meta.length ? '<p class="meta">' + meta.join(', ') + '</p>' : '') +
         (isOpen ? '<div class="more">' +
           (t.details ? '<p>' + esc(t.details) + '</p>' : '') +
@@ -475,6 +511,7 @@
           '</div></div>' : '') +
       '</div>' +
       (t._local ? '<span class="check" aria-hidden="true"></span>'
+        : sel ? '<button class="sel" type="button" data-act="select" aria-pressed="' + selected.has(t.id) + '" aria-label="Select ' + esc(t.title) + '"><span></span></button>'
         : '<button class="check" type="button" data-act="' + (done ? 'reopen' : 'done') + '" aria-label="' +
           (done ? 'Reopen ' : 'Mark done: ') + esc(t.title) + '"><span></span></button>') +
     '</div>';
@@ -513,6 +550,55 @@
       '<p class="review-note">' + esc(seen) + ' Recordings are turned into text and sorted when it is on.</p></div>';
   }
 
+  function selectBar(kind) {
+    if (selecting === kind) return '<div class="list-tools"><span class="sel-hint">Tap items to select them</span></div>';
+    return '<div class="list-tools"><button class="text-btn" type="button" data-select-mode="' + kind + '">Select</button></div>';
+  }
+
+  function renderActionBar() {
+    const bar = $('#selBar');
+    document.body.classList.toggle('selecting', Boolean(selecting));
+    if (!selecting) { bar.hidden = true; return; }
+    const n = selected.size;
+    bar.hidden = false;
+    bar.innerHTML = '<span class="sel-count">' + n + ' selected</span>' +
+      (selecting === 'tasks'
+        ? '<button class="pill" type="button" data-bulk="done"' + (n ? '' : ' disabled') + '>Mark done</button>'
+        : '<button class="pill" type="button" data-bulk="move"' + (n ? '' : ' disabled') + '>Move to…</button>') +
+      '<button class="pill danger" type="button" data-bulk="delete"' + (n ? '' : ' disabled') + '>Delete</button>' +
+      '<button class="text-btn" type="button" data-bulk="cancel">Done</button>';
+  }
+
+  function startSelecting(kind) {
+    selecting = kind;
+    selected.clear();
+    expanded.clear();
+    render();
+  }
+
+  function stopSelecting() {
+    selecting = null;
+    selected.clear();
+    render();
+  }
+
+  function deleteSelected() {
+    const ids = Array.from(selected);
+    if (selecting === 'tasks') {
+      ids.forEach(id => setTaskStatus(id, 'cancelled'));
+      toast(ids.length === 1 ? 'Task deleted' : ids.length + ' tasks deleted', 'Their calendar blocks are removed.');
+    } else {
+      ids.forEach(id => {
+        if (/^P-/.test(id)) { cache.photos = (cache.photos || []).filter(p => p.id !== id); enqueue({ kind: 'photo_delete', id: id }); }
+        else { cache.notes = cache.notes.filter(n => n.id !== id); enqueue({ kind: 'note_delete', id: id }); }
+      });
+      recountCategories();
+      save(KEYS.cache, cache);
+      toast(ids.length === 1 ? 'Deleted' : ids.length + ' items deleted', 'The files go to the Drive bin, where you can restore them for 30 days.');
+    }
+    stopSelecting();
+  }
+
   function renderToday() {
     const t0 = today();
     const open = openTasks();
@@ -535,12 +621,14 @@
     }
     html += group('Needs attention', late, { showDay: true }, 'late');
     html += group('Today', list);
+    const anytime = open.filter(t => !t.block_start && !t.due_date && !t._finding);
     html += group('Done today', done);
-    if (configured() && !late.length && !list.length && !done.length && !(cache.pending || []).length) {
+    html += group('Anytime (no time limit)', anytime);
+    if (configured() && !late.length && !list.length && !done.length && !anytime.length && !(cache.pending || []).length) {
       html += '<div class="empty"><strong>Nothing planned today</strong>Tap the red button and say what you need to do, ' +
         'for example: "Send the supplier report to Maria by Friday."</div>';
     }
-    $('#view-today').innerHTML = html + addTaskButton;
+    $('#view-today').innerHTML = selectBar('tasks') + html + (selecting ? '' : addTaskButton);
   }
 
   function renderWeek() {
@@ -558,18 +646,21 @@
     const later = open.filter(t => { const k = t.block_start ? t.block_start.slice(0, 10) : t.due_date; return k && k >= end; }).sort(byTime);
     const backlog = open.filter(t => !t.block_start && !t.due_date);
     html += group('Later', later, { showDay: true });
-    html += group('No date', backlog);
+    html += group('Anytime (no time limit)', backlog);
     const count = open.filter(t => { const k = t.block_start ? t.block_start.slice(0, 10) : t.due_date; return k && k < end; }).length;
     $('#dayTitle').textContent = 'Next 7 days';
     $('#daySub').textContent = count ? count + (count === 1 ? ' task planned' : ' tasks planned') : 'Nothing planned';
     if (!html) html = '<div class="empty"><strong>A clear week</strong>New tasks you record will land here in free time slots.</div>';
-    $('#view-week').innerHTML = html + addTaskButton;
+    $('#view-week').innerHTML = selectBar('tasks') + html + (selecting ? '' : addTaskButton);
   }
 
   function photoItem(p, local) {
     const src = local ? p.thumb : thumbCache[p.id];
     const created = local ? p.takenAt : p.created;
-    return '<article class="note photo"' + (local ? ' data-local-photo="' + esc(p.qid) + '"' : ' data-photo="' + esc(p.id) + '"') + '>' +
+    const sel = selecting === 'notes' && !local;
+    return '<article class="note photo' + (sel ? ' selectable' : '') + (sel && selected.has(p.id) ? ' selected' : '') + '"' +
+      (local ? ' data-local-photo="' + esc(p.qid) + '"' : ' data-photo="' + esc(p.id) + '"') + '>' +
+      (sel ? '<button class="sel" type="button" data-select-item="' + esc(p.id) + '" aria-pressed="' + selected.has(p.id) + '" aria-label="Select photo"><span></span></button>' : '') +
       '<div class="thumb">' + (src ? '<img alt="" src="' + esc(src) + '">' : '<span aria-hidden="true"></span>') + '</div>' +
       '<div class="photo-text">' +
         '<h3>' + esc(p.caption || 'Photo') + '</h3>' +
@@ -611,7 +702,10 @@
       if (it.type === 'photo') return photoItem(it.n, false);
       if (it.type === 'local') return photoItem(it.n, true);
       const n = it.n;
-      return '<article class="note' + (expandedNotes.has(n.id) ? ' open' : '') + '" data-note="' + esc(n.id) + '">' +
+      const sel = selecting === 'notes' && !n._local;
+      return '<article class="note' + (expandedNotes.has(n.id) && !selecting ? ' open' : '') + (sel ? ' selectable' : '') +
+          (sel && selected.has(n.id) ? ' selected' : '') + '" data-note="' + esc(n.id) + '">' +
+        (sel ? '<button class="sel" type="button" data-select-item="' + esc(n.id) + '" aria-pressed="' + selected.has(n.id) + '" aria-label="Select ' + esc(n.title) + '"><span></span></button>' : '') +
         (n.category ? '<span class="cat-label">' + esc(n.category) + '</span>' : '') +
         '<h3>' + esc(n.title) + '</h3>' +
         '<p class="meta">' + (n._local ? 'Saving, ' : '') + esc(relDay(n.created)) + ' ' + esc(hm(n.created)) + ', <span class="area-' + esc(n.area) + '">' +
@@ -620,7 +714,8 @@
         '<p class="note-body">' + esc(n.body) + '</p>' +
         '<div class="note-actions">' +
           (n.url ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">Open in Drive</a>' : '') +
-          (n._local ? '' : '<button class="pill" type="button" data-edit-note>Edit</button>') +
+          (n._local ? '' : '<button class="pill" type="button" data-edit-note>Edit</button>' +
+            '<button class="pill" type="button" data-note-task>Make it a task</button>') +
         '</div>' +
       '</article>';
     }).join('')
@@ -720,6 +815,7 @@
     else if (view === 'week') renderWeek();
     else if (view === 'notes') renderNotes();
     else renderReview();
+    renderActionBar();
     updateSyncState();
   }
 
@@ -973,15 +1069,23 @@
     $('#edAutoFields').hidden = w !== 'auto';
   }
 
-  function openEditor(task) {
+  let fromNote = null;           // note being turned into a task
+
+  function showLevelText() {
+    const l = radio('edLevel') || 'normal';
+    $('#edLevelText').textContent = ruleText(profiles()[l]) + (radio('edWhen') === 'none' ? ' Only for tasks with a time block.' : '');
+  }
+
+  function openEditor(task, prefill) {
     editing = task || null;
+    fromNote = prefill && prefill.noteId ? prefill.noteId : null;
     const has = task && task.block_start;
     const nh = nextHalfHour();
-    $('#edHeading').textContent = task ? 'Edit task' : 'New task';
-    $('#edTitle').value = task ? task.title : '';
-    $('#edDetails').value = task ? task.details : '';
-    setRadio('edArea', task ? task.area : 'personal');
-    setRadio('edWhen', task ? (has ? 'time' : 'none') : 'time');
+    $('#edHeading').textContent = task ? 'Edit task' : fromNote ? 'Make it a task' : 'New task';
+    $('#edTitle').value = task ? task.title : prefill ? prefill.title : '';
+    $('#edDetails').value = task ? task.details : prefill ? prefill.details : '';
+    setRadio('edArea', task ? task.area : prefill ? prefill.area : 'personal');
+    setRadio('edWhen', task ? (has ? 'time' : 'none') : prefill ? 'auto' : 'time');
     $('#edDate').value = has ? task.block_start.slice(0, 10) : nh.date;
     $('#edStart').value = has ? hm(task.block_start) : nh.time;
     $('#edEnd').value = has ? hm(task.block_end) : addMinutesHM(nh.time, 30);
@@ -989,7 +1093,9 @@
     $('#edDuration').value = ['15', '30', '45', '60', '90', '120'].indexOf(String(len)) !== -1 ? String(len) : '30';
     $('#edDue').value = task ? task.due_date : '';
     $('#edError').textContent = '';
-    edOriginal = { when: radio('edWhen'), date: $('#edDate').value, start: $('#edStart').value, end: $('#edEnd').value };
+    setRadio('edLevel', task ? (task.importance || 'normal') : 'normal');
+    showLevelText();
+    edOriginal = { when: radio('edWhen'), date: $('#edDate').value, start: $('#edStart').value, end: $('#edEnd').value, level: radio('edLevel') };
     showWhenFields();
     if (typeof ed.showModal === 'function') ed.showModal(); else ed.setAttribute('open', '');
     if (!task) $('#edTitle').focus();
@@ -1000,6 +1106,7 @@
     const title = $('#edTitle').value.trim();
     if (!title) { err.textContent = 'Give the task a title.'; $('#edTitle').focus(); return; }
     const fields = { title: title, details: $('#edDetails').value.trim(), area: radio('edArea') || 'personal', due_date: $('#edDue').value || '' };
+    if (!editing || radio('edLevel') !== edOriginal.level) fields.importance = radio('edLevel') || 'normal';
     const when = radio('edWhen');
     if (when === 'time') {
       const date = $('#edDate').value, start = $('#edStart').value;
@@ -1026,6 +1133,13 @@
       const job = { kind: 'add', fields: fields, qid: newId() };
       cache.tasks.push(localTask(job));
       enqueue(job);
+      if (fromNote) {                 // the note became a task: remove the note
+        cache.notes = cache.notes.filter(n => n.id !== fromNote);
+        enqueue({ kind: 'note_delete', id: fromNote });
+        recountCategories();
+        toast('Moved to tasks', fields.title);
+        fromNote = null;
+      }
     }
     save(KEYS.cache, cache);
     ed.close();
@@ -1101,6 +1215,10 @@
 
   function openNoteEditor(note) {
     editingNote = note || null;
+    const del = $('#noteDelete');
+    del.hidden = !note;
+    del.textContent = 'Delete note';
+    delete del.dataset.confirm;
     fillCategoryList();
     $('#noteHeading').textContent = note ? 'Edit note' : 'New note';
     $('#noteTitle').value = note ? note.title : '';
@@ -1169,6 +1287,44 @@
     if (typeof catDlg.showModal === 'function') catDlg.showModal(); else catDlg.setAttribute('open', '');
   }
 
+  /* ---------------- Reminder setup ---------------- */
+
+  const remDlg = $('#remDlg');
+  const BEFORE_OPTIONS = [['', 'Off'], ['0', 'At the start'], ['5', '5 minutes'], ['10', '10 minutes'], ['15', '15 minutes'],
+    ['30', '30 minutes'], ['60', '1 hour'], ['120', '2 hours'], ['180', '3 hours']];
+
+  function openReminderSetup() {
+    const p = profiles();
+    $('#remLevels').innerHTML = LEVELS.filter(l => l[0] !== 'quiet').map(([key, name]) => {
+      const r = p[key];
+      return '<fieldset class="rem-level" data-level="' + key + '"><legend>' + name + '</legend>' +
+        '<div class="rem-row"><label>Days before <select class="r-days">' +
+          [0, 1, 2, 3, 5, 7].map(n => '<option value="' + n + '"' + (Number(r.daysBefore) === n ? ' selected' : '') + '>' + (n ? n + (n === 1 ? ' day' : ' days') : 'Off') + '</option>').join('') +
+        '</select></label><label>at <input class="r-days-at" type="time" value="' + esc(r.daysAt || '09:00') + '"></label></div>' +
+        '<div class="rem-row"><label class="check-label"><input class="r-morning-on" type="checkbox"' + (r.morning ? ' checked' : '') + '> On the day, in the morning</label>' +
+        '<label>at <input class="r-morning" type="time" value="' + esc(r.morning || '07:30') + '"></label></div>' +
+        '<div class="rem-row"><label>Before the start <select class="r-before">' +
+          BEFORE_OPTIONS.map(([v, t]) => '<option value="' + v + '"' + (String(r.before === null || r.before === undefined ? '' : r.before) === v ? ' selected' : '') + '>' + t + '</option>').join('') +
+        '</select></label></div>' +
+        '<p class="hint r-text">' + esc(ruleText(r)) + '</p></fieldset>';
+    }).join('') + '<p class="hint">Quiet tasks get no alerts. Alerts come from Google Calendar on your phone.</p>';
+    if (typeof remDlg.showModal === 'function') remDlg.showModal(); else remDlg.setAttribute('open', '');
+  }
+
+  function readReminderSetup() {
+    const out = { quiet: DEFAULT_PROFILES.quiet };
+    document.querySelectorAll('#remLevels .rem-level').forEach(fs => {
+      const before = fs.querySelector('.r-before').value;
+      out[fs.dataset.level] = {
+        daysBefore: Number(fs.querySelector('.r-days').value) || 0,
+        daysAt: fs.querySelector('.r-days-at').value || '09:00',
+        morning: fs.querySelector('.r-morning-on').checked ? (fs.querySelector('.r-morning').value || '07:30') : '',
+        before: before === '' ? null : Number(before),
+      };
+    });
+    return out;
+  }
+
   /* ---------------- Settings ---------------- */
 
   const dlg = $('#settings');
@@ -1207,7 +1363,12 @@
 
   /* ---------------- Events ---------------- */
 
-  document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => { view = b.dataset.view; render(); window.scrollTo(0, 0); }));
+  document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+    view = b.dataset.view;
+    if (selecting) { selecting = null; selected.clear(); }
+    render();
+    window.scrollTo(0, 0);
+  }));
 
   $('#recBtn').addEventListener('click', () => { if (recording()) finishRecording(); else openRecorder(); });
   $('#cancelRec').addEventListener('click', cancelRecording);
@@ -1254,6 +1415,22 @@
       return;
     }
 
+    const selMode = e.target.closest('[data-select-mode]');
+    if (selMode) { startSelecting(selMode.dataset.selectMode); return; }
+    if (selecting === 'notes') {
+      const item = e.target.closest('[data-note], [data-photo]');
+      if (item && !e.target.closest('a')) {
+        const id = item.dataset.note || item.dataset.photo;
+        if (!/^local-/.test(id)) { if (selected.has(id)) selected.delete(id); else selected.add(id); renderNotes(); renderActionBar(); }
+        return;
+      }
+    }
+    const toTask = e.target.closest('[data-note-task]');
+    if (toTask) {
+      const n = cache.notes.find(x => x.id === toTask.closest('[data-note]').dataset.note);
+      if (n) openEditor(null, { noteId: n.id, title: n.title, details: n.body, area: n.area });
+      return;
+    }
     const chip = e.target.closest('[data-filter]');
     if (chip) { noteFilter = chip.dataset.filter; renderNotes(); return; }
     if (e.target.closest('[data-add-note]')) { openNoteEditor(null); return; }
@@ -1275,6 +1452,11 @@
     const task = cache.tasks.find(t => t.id === id);
     const act = btn.dataset.act;
     if (task && task._local) return;
+    if (act === 'select') {
+      if (selected.has(id)) selected.delete(id); else selected.add(id);
+      render();
+      return;
+    }
     if (act === 'toggle') { if (expanded.has(id)) expanded.delete(id); else expanded.add(id); render(); }
     else if (act === 'edit') openEditor(task);
     else if (act === 'done') setTaskStatus(id, 'done');
@@ -1303,6 +1485,83 @@
   $('#photoForm').addEventListener('submit', e => { e.preventDefault(); savePhoto(); });
   $('#photoRetake').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; camInput.value = ''; camInput.click(); });
   $('#photoCancel').addEventListener('click', () => { photoDlg.close(); pendingPhoto = null; });
+
+  // selecting several items
+  $('#selBar').addEventListener('click', e => {
+    const b = e.target.closest('[data-bulk]');
+    if (!b || b.disabled) return;
+    const act = b.dataset.bulk;
+    if (act === 'cancel') { stopSelecting(); return; }
+    if (act === 'done') {
+      Array.from(selected).forEach(id => setTaskStatus(id, 'done'));
+      toast(selected.size === 1 ? 'Marked done' : selected.size + ' tasks marked done', '');
+      stopSelecting();
+    } else if (act === 'delete') {
+      if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Delete ' + selected.size + '? Tap again'; return; }
+      deleteSelected();
+    } else if (act === 'move') {
+      const notes = Array.from(selected).filter(id => !/^P-/.test(id));
+      if (!notes.length) { toast('Photos have no categories', 'Select notes to move them.', true); return; }
+      fillCategoryList();
+      $('#moveCat').value = '';
+      $('#moveHint').textContent = notes.length + (notes.length === 1 ? ' note' : ' notes') + '. Leave empty to remove the category.';
+      if (typeof moveDlg.showModal === 'function') moveDlg.showModal(); else moveDlg.setAttribute('open', '');
+    }
+  });
+  const moveDlg = $('#moveDlg');
+  $('#moveCat').addEventListener('input', () => {
+    const v = $('#moveCat').value.trim();
+    const c = v ? findCategory(v) : null;
+    $('#moveHint').textContent = !v ? 'Leave empty to remove the category.' : c ? 'Into "' + c.name + '".' : 'New category "' + niceName(v) + '" will be created.';
+  });
+  $('#moveCancel').addEventListener('click', () => moveDlg.close());
+  $('#moveForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const cat = $('#moveCat').value.trim();
+    if (cat && !findCategory(cat)) applyCategoryLocally({ op: 'create', name: cat, qid: newId() });
+    const notes = Array.from(selected).filter(id => !/^P-/.test(id));
+    notes.forEach(id => {
+      const n = cache.notes.find(x => x.id === id);
+      if (n) patchNote(n, { category: cat });
+      enqueue({ kind: 'note_update', id: id, fields: { category: cat } });
+    });
+    recountCategories();
+    save(KEYS.cache, cache);
+    moveDlg.close();
+    toast((notes.length === 1 ? 'Note moved' : notes.length + ' notes moved'), cat ? 'To ' + (findCategory(cat) || { name: niceName(cat) }).name + '.' : 'Category removed.');
+    stopSelecting();
+  });
+  $('#noteDelete').addEventListener('click', () => {
+    const b = $('#noteDelete');
+    if (!editingNote) return;
+    if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again to delete'; return; }
+    cache.notes = cache.notes.filter(n => n.id !== editingNote.id);
+    enqueue({ kind: 'note_delete', id: editingNote.id });
+    recountCategories();
+    save(KEYS.cache, cache);
+    noteDlg.close();
+    toast('Note deleted', 'The file goes to the Drive bin.');
+    render();
+  });
+
+  // reminders
+  document.querySelectorAll('input[name="edLevel"], input[name="edWhen"]').forEach(r => r.addEventListener('change', showLevelText));
+  $('#openReminders').addEventListener('click', () => { dlg.close(); openReminderSetup(); });
+  $('#remLevels').addEventListener('change', () => {
+    const p = readReminderSetup();
+    document.querySelectorAll('#remLevels .rem-level').forEach(fs => { fs.querySelector('.r-text').textContent = ruleText(p[fs.dataset.level]); });
+  });
+  $('#remCancel').addEventListener('click', () => remDlg.close());
+  $('#remForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const p = readReminderSetup();
+    cache.reminderProfiles = p;
+    save(KEYS.cache, cache);
+    queue = queue.filter(j => j.kind !== 'reminders');
+    enqueue({ kind: 'reminders', profiles: p });
+    remDlg.close();
+    toast('Reminder setup saved', 'Upcoming blocks get the new alerts once it syncs.');
+  });
 
   // notes and categories
   $('#noteCat').addEventListener('input', showCatHint);
@@ -1363,7 +1622,8 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finishRecording(); }
       return;
     }
-    const anyDialog = dlg.open || ed.open || photoDlg.open || noteDlg.open || catDlg.open;
+    const anyDialog = dlg.open || ed.open || photoDlg.open || noteDlg.open || catDlg.open || moveDlg.open || remDlg.open;
+    if (selecting && e.key === 'Escape' && !anyDialog) { stopSelecting(); return; }
     if (typing || anyDialog || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'r' || e.key === 'R') { e.preventDefault(); openRecorder(); }
     else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openEditor(null); }
