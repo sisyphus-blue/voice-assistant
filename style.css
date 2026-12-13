@@ -492,3 +492,110 @@ body.selecting .toasts { bottom: calc(var(--tabbar) + var(--safe-b) + 150px); }
   font-weight: 400; font-size: var(--step-0); padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper);
 }
 .rem-level .hint { margin: 0; }
+
+/* ---------- v2.0: short term / long term ---------- */
+
+.subtabs { display: flex; gap: 6px; margin-top: 14px; }
+.subtab {
+  border: 1px solid var(--line); background: var(--surface); border-radius: 999px;
+  padding: 8px 16px; font-size: var(--step--1);
+}
+.subtab[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 700; }
+
+.list-tools { align-items: center; gap: 16px; }
+.lp-hint { color: var(--muted); font-size: 0.8125rem; margin-right: auto; }
+@media (hover: hover) and (pointer: fine) { .lp-hint { visibility: hidden; } }
+
+/* Long press needs the text to stay put. */
+.task, .plan, .note { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.task .more, .note.open .note-body { -webkit-user-select: text; user-select: text; }
+
+.task .scene { margin: 2px 0 0; font-size: var(--step--1); color: var(--ink); opacity: 0.85;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hz, .tag-unplanned {
+  display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 0.75rem; font-weight: 700;
+  border: 1px solid currentColor; line-height: 1.5;
+}
+.hz { color: var(--work); }
+.tag-unplanned { color: var(--personal); }
+
+/* Plans: a task with parts */
+.plan { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.plan:last-child { border-bottom: 0; }
+.plan-top { display: flex; align-items: start; gap: 8px; }
+.plan-head {
+  flex: 1; min-width: 0; display: grid; gap: 4px; text-align: left;
+  border: 0; background: none; padding: 4px 0 4px 15px;
+  border-left: 3px solid var(--personal); margin-left: calc(4.6rem + 12px);
+}
+.plan.work .plan-head { border-left-color: var(--work); }
+.plan-title { font-weight: 700; font-size: var(--step-0); line-height: 1.3; overflow-wrap: anywhere; }
+.plan-title::after { content: " ▸"; color: var(--muted); font-weight: 400; }
+.plan.open .plan-title::after { content: " ▾"; }
+.plan-meta { color: var(--muted); font-size: var(--step--1); }
+.plan-meta .due-late { color: var(--late); font-weight: 700; }
+.plan.done .plan-title { text-decoration: line-through; color: var(--muted); }
+.progress { display: block; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; max-width: 260px; }
+.progress i { display: block; height: 100%; background: var(--personal); border-radius: 3px; }
+.plan.work .progress i { background: var(--work); }
+.plan-parts { margin: 4px 0 0; }
+.plan-parts .task { padding: 9px 0; }
+.plan-parts .task .time { font-size: var(--step--1); }
+.plan-details { margin: 8px 0 0 calc(4.6rem + 30px); color: var(--muted); white-space: pre-wrap; font-size: var(--step--1); }
+.plan-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px calc(4.6rem + 30px); }
+.plan.selected { background: color-mix(in srgb, var(--work) 8%, transparent); }
+
+.long-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.add-row.first { margin-top: 18px; }
+
+/* Review dashboard */
+.week-nav { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; }
+.week-nav span { font-weight: 700; }
+.week-nav .pill[disabled] { opacity: 0.4; }
+ul.mini { list-style: none; margin: 8px 0 0; padding: 0; }
+ul.mini li { display: flex; align-items: baseline; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+ul.mini li:last-child { border-bottom: 0; }
+ul.mini li small { margin-left: auto; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 8px; }
+ul.mini .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--personal); transform: translateY(-1px); }
+ul.mini .dot.work { background: var(--work); }
+ul.mini.scenes li { display: grid; gap: 2px; }
+ul.mini.scenes li span { color: var(--muted); font-size: var(--step--1); }
+.plan-progress { display: grid; gap: 6px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.plan-progress:last-child { border-bottom: 0; }
+.plan-progress small { display: block; color: var(--muted); font-size: var(--step--1); }
+.plan-progress .progress { max-width: none; }
+
+/* Bin */
+.bin-row { display: grid; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.bin-row b { display: block; overflow-wrap: anywhere; }
+.bin-row small { display: block; color: var(--muted); font-size: var(--step--1); }
+.bin-kind { display: block; font-size: 0.75rem; font-weight: 700; color: var(--muted); }
+.bin-row .row-actions { display: flex; gap: 8px; }
+
+/* Split dialog */
+.stepper { display: flex; align-items: center; gap: 14px; }
+.step-btn {
+  width: 48px; height: 48px; border-radius: 50%; border: 1px solid var(--line); background: var(--paper);
+  font-size: 1.5rem; line-height: 1; display: grid; place-items: center;
+}
+.step-btn:disabled { opacity: 0.35; }
+.stepper output { font-size: var(--step-2); font-weight: 700; min-width: 2ch; text-align: center; font-variant-numeric: tabular-nums; }
+.split-names { display: grid; gap: 8px; max-height: 40vh; overflow: auto; }
+.split-names label { grid-template-columns: 4.5rem 1fr; align-items: center; font-weight: 400; color: var(--muted); }
+
+/* Import dialog: roomy on a desktop */
+.import-dlg { width: min(94vw, 760px); }
+.map-set { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 0; display: grid; gap: 10px; }
+.map-set legend { font-weight: 700; font-size: var(--step--1); padding: 0 6px; }
+.map-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.settings .check-label { display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: var(--step-0); }
+.settings .check-label input { width: 20px; height: 20px; }
+.row3.row2 label:first-child { grid-column: auto; }
+.imp-preview { border-top: 1px solid var(--line); padding-top: 8px; }
+.imp-preview p { margin: 6px 0 0; }
+@media (max-width: 480px) { .map-grid { grid-template-columns: 1fr; } }
+.tab { white-space: nowrap; font-size: 0.75rem; }
+.review-table th { white-space: nowrap; }
+.split-names input { min-width: 0; width: 100%; }
+#impBody { display: grid; gap: 14px; }
+#impError:empty { display: none; }

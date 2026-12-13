@@ -14,14 +14,18 @@
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } };
 
   let settings = Object.assign({ url: '', token: '', lang: 'en-GB', voice: 'whisper' }, load(KEYS.settings, {}));
-  let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
+  let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], bin: [], binDays: 3,
+                              weekly: { on: true, day: 0, time: '18:00' }, workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
   let noteFilter = 'all';                 // 'all', '' (no category) or a category name
   let selecting = null;                   // null, 'tasks' or 'notes': choosing several items at once
   const selected = new Set();
   let queue = load(KEYS.queue, []);        // small text jobs: capture, status, update, add
   let failed = load(KEYS.failed, []);
   let outbox = [];                         // photos and voice recordings, kept in IndexedDB
-  let view = 'today';
+  let view = 'today';                      // today, week, done (short term), long, notes, review
+  let reviewWeek = 0;                      // 0 = this week, -1 = last week ...
+  const expandedPlans = new Set();
+  let suppressClick = false;               // a long press already selected the item
   let flushing = false;
   let syncing = false;
   const expanded = new Set();
@@ -168,6 +172,14 @@
     if (job.kind === 'note_delete') return api('note_delete', { id: job.id });
     if (job.kind === 'reminders') return api('reminders_set', { profiles: job.profiles });
     if (job.kind === 'photo_delete') return api('photo_delete', { id: job.id });
+    if (job.kind === 'bin') return api('bin', { kind: job.item, id: job.id });
+    if (job.kind === 'restore') return api('restore', { id: job.id });
+    if (job.kind === 'purge') return api(job.id === '*' ? 'empty_bin' : 'purge', { id: job.id });
+    if (job.kind === 'split') return api('split', { id: job.id, parts: job.parts });
+    if (job.kind === 'log_done') return api('log_done', { clientId: job.qid, fields: job.fields });
+    if (job.kind === 'import') return api('import_plan', Object.assign({ clientId: job.qid }, job.plan));
+    if (job.kind === 'weekly_set') return api('weekly_set', job.weekly);
+    if (job.kind === 'weekly_summary') return api('weekly_summary', { week: job.week });
     return Promise.reject(new Error('Unknown job'));
   }
 
@@ -181,6 +193,13 @@
       }
       if (r.message) toast(r.title, r.message, true);
     }
+    const r = data && data.result;
+    if (!r) return;
+    if (job.kind === 'split' && r.message) toast(r.title, r.message, true);
+    if (job.kind === 'restore' && !r.missing) toast('Restored: ' + r.title, r.parts ? 'With its ' + r.parts + ' parts.' : '');
+    if (job.kind === 'log_done' && r.kind === 'completed') toast('Ticked off: ' + r.title, 'It was already on your list.');
+    if (job.kind === 'import' && !r.duplicate) toast('Imported: ' + r.title, r.scenes + ' scenes in ' + r.plans + (r.plans === 1 ? ' task' : ' tasks') + ', in Long term.');
+    if (job.kind === 'weekly_summary') toast('Weekly summary saved', r.title + ', in Drive under Notes/Weekly reviews.');
   }
 
   async function flush() {
@@ -255,6 +274,7 @@
       const data = await api('sync');
       cache = { tasks: data.tasks || [], notes: data.notes || [], categories: data.categories || [], photos: data.photos || [], pending: data.pending || [],
                 reminderProfiles: data.reminderProfiles || cache.reminderProfiles || null,
+                bin: data.bin || [], binDays: data.binDays || 3, weekly: data.weekly || cache.weekly,
                 workerSeen: data.workerSeen || '', aiMode: data.aiMode || '', syncedAt: stamp(new Date()) };
       applyPending();
       save(KEYS.cache, cache);
@@ -269,10 +289,18 @@
 
   /* Changes made on this device that the backend has not confirmed yet. */
   function patchTask(t, f) {
-    ['title', 'details', 'area', 'due_date', 'importance'].forEach(k => { if (k in f) t[k] = f[k]; });
-    if (f.when === 'time') { t.block_start = f.block_start; t.block_end = f.block_end; t._finding = false; }
+    ['title', 'details', 'area', 'due_date', 'importance', 'parent_id', 'part_no'].forEach(k => { if (k in f) t[k] = f[k]; });
+    if ('horizon' in f) {
+      const h = f.horizon === 'long' ? 'long' : 'short';
+      if (h !== hz(t)) {                    // unscheduled parts follow their task
+        cache.tasks.filter(k => k.parent_id === t.id && k.status === 'open' && !k.block_start && hz(k) === hz(t)).forEach(k => { k.horizon = h; });
+      }
+      t.horizon = h;
+      if (h === 'long' && !f.when) { t.block_start = ''; t.block_end = ''; }
+    }
+    if (f.when === 'time') { t.block_start = f.block_start; t.block_end = f.block_end; t._finding = false; t.horizon = 'short'; }
     else if (f.when === 'none') { t.block_start = ''; t.block_end = ''; t._finding = false; }
-    else if (f.when === 'auto') t._finding = true;
+    else if (f.when === 'auto') { t._finding = true; t.horizon = 'short'; }
   }
 
   /* ---------------- Reminder levels ---------------- */
@@ -298,9 +326,56 @@
 
   function localTask(job) {
     const t = { id: 'local-' + job.qid, created: stamp(new Date()), title: '', details: '', area: 'personal', status: 'open',
-                due_date: '', block_start: '', block_end: '', completed_at: '', importance: 'normal', _local: true };
+                due_date: '', block_start: '', block_end: '', completed_at: '', importance: 'normal', horizon: 'short',
+                parent_id: '', part_no: '', meta: '', _local: true };
     patchTask(t, job.fields);
+    if (job.fields.horizon === 'long') t.horizon = 'long';
     return t;
+  }
+
+  /* Placeholder parts while a split, a new task with parts or an import is on its way. */
+  function localParts(parent, names, start, qid) {
+    return names.map((nm, i) => ({ id: 'local-' + qid + '-' + i, created: stamp(new Date()), title: nm || 'Part ' + (start + i + 1),
+      details: '', area: parent.area, status: 'open', due_date: parent.due_date || '', block_start: '', block_end: '', completed_at: '',
+      importance: parent.importance || 'normal', horizon: hz(parent), parent_id: parent.id, part_no: String(start + i + 1), meta: '', _local: true }));
+  }
+
+  function removeTaskLocally(id) {
+    const ids = new Set([id]);
+    cache.tasks.forEach(k => { if (k.parent_id === id) ids.add(k.id); });
+    const t = cache.tasks.find(x => x.id === id);
+    cache.tasks = cache.tasks.filter(x => !ids.has(x.id));
+    if (t && t.parent_id) updateParentLocally(t.parent_id);
+    return t;
+  }
+
+  function updateParentLocally(pid) {
+    const p = cache.tasks.find(x => x.id === pid);
+    const kids = kidsOf(pid);
+    if (!p || !kids.length) return;
+    const all = kids.every(k => k.status === 'done');
+    if (all && p.status === 'open') { p.status = 'done'; p.completed_at = stamp(new Date()); }
+    else if (!all && p.status === 'done') { p.status = 'open'; p.completed_at = ''; }
+  }
+
+  function binLocally(kind, id, title, parts) {
+    cache.bin = cache.bin || [];
+    if (cache.bin.some(b => b._item === id)) return;
+    const now = new Date();
+    cache.bin.unshift({ id: 'local-bin-' + id, kind: kind, title: title, deleted_at: stamp(now), parts: parts || 0, _item: id, _local: true,
+      expires: stamp(new Date(now.getTime() + (cache.binDays || 3) * 86400000)) });
+  }
+
+  function importPlaceholders(job) {
+    const out = [];
+    (job.plan.chunks || []).forEach((c, i) => {
+      const p = { id: 'local-' + job.qid + '-p' + i, created: stamp(new Date()), title: c.title, details: '', area: job.plan.area || 'personal',
+        status: 'open', due_date: '', block_start: '', block_end: '', completed_at: '', importance: 'normal', horizon: 'long',
+        parent_id: '', part_no: '', meta: '', _local: true };
+      out.push(p);
+      c.scenes.forEach((sc, j) => out.push(Object.assign(localParts(p, [sc.title], j, job.qid + '-p' + i)[0], { details: sc.details, meta: JSON.stringify(sc.meta || {}) })));
+    });
+    return out;
   }
 
   function applyPending() {
@@ -326,6 +401,32 @@
         cache.notes = cache.notes.filter(n => n.id !== j.id);
       } else if (j.kind === 'photo_delete') {
         cache.photos = (cache.photos || []).filter(p => p.id !== j.id);
+      } else if (j.kind === 'bin') {
+        let title = '', parts = 0;
+        if (j.item === 'task') { parts = kidsOf(j.id).length; const t = removeTaskLocally(j.id); title = t ? t.title : j.title; }
+        else if (j.item === 'note') { const n = cache.notes.find(x => x.id === j.id); title = n ? n.title : j.title; cache.notes = cache.notes.filter(x => x.id !== j.id); }
+        else { const ph = (cache.photos || []).find(x => x.id === j.id); title = ph ? ph.caption || 'Photo' : j.title; cache.photos = (cache.photos || []).filter(x => x.id !== j.id); }
+        binLocally(j.item, j.id, title || j.title || 'Item', parts);
+      } else if (j.kind === 'restore' || j.kind === 'purge') {
+        cache.bin = j.id === '*' ? [] : (cache.bin || []).filter(b => b.id !== j.id);
+      } else if (j.kind === 'split') {
+        const t = cache.tasks.find(x => x.id === j.id);
+        if (t && !cache.tasks.some(x => x.id === 'local-' + j.qid + '-0')) {
+          t.block_start = ''; t.block_end = '';
+          const names = Array.isArray(j.parts) ? j.parts : new Array(Number(j.parts) || 0).fill('');
+          cache.tasks = cache.tasks.concat(localParts(t, names, kidsOf(t.id).length, j.qid));
+        }
+      } else if (j.kind === 'log_done' && !cache.tasks.some(t => t.id === 'local-' + j.qid)) {
+        cache.tasks.push(Object.assign(localTask({ qid: j.qid, fields: { title: j.fields.title, area: j.fields.area, details: j.fields.details } }),
+          { status: 'done', completed_at: j.fields.completed_at || stamp(new Date()), logged: true }));
+      } else if (j.kind === 'import' && !cache.tasks.some(t => t.id === 'local-' + j.qid + '-p0')) {
+        cache.tasks = cache.tasks.concat(importPlaceholders(j));
+      } else if (j.kind === 'weekly_set') {
+        cache.weekly = j.weekly;
+      }
+      if (j.kind === 'add' && Number(j.fields.parts) >= 2) {
+        const t = cache.tasks.find(x => x.id === 'local-' + j.qid);
+        if (t && !kidsOf(t.id).length) cache.tasks = cache.tasks.concat(localParts(t, new Array(Number(j.fields.parts)).fill(''), 0, j.qid));
       }
     });
     recountCategories();
@@ -411,11 +512,38 @@
     if (!t || t._local) return;
     t.status = status;
     t.completed_at = status === 'done' ? stamp(new Date()) : '';
+    if (t.parent_id) updateParentLocally(t.parent_id);
+    else if (status === 'done') kidsOf(t.id).forEach(k => { if (k.status === 'open') { k.status = 'done'; k.completed_at = t.completed_at; } });
     save(KEYS.cache, cache);
     render();
     queue = queue.filter(j => !(j.kind === 'status' && j.id === id));
     enqueue({ kind: 'status', id: id, status: status, at: t.completed_at });
   }
+
+  /* Everything deleted goes to the bin for a few days first. */
+  function binTask(id) {
+    const t = cache.tasks.find(x => x.id === id);
+    if (!t || t._local) return null;
+    const job = { kind: 'bin', item: 'task', id: id, title: t.title };
+    binLocally('task', id, t.title, kidsOf(id).length);
+    removeTaskLocally(id);
+    queue = queue.filter(j => !(j.kind === 'status' && j.id === id));
+    enqueue(job);
+    return t;
+  }
+
+  function binItem(kind, id) {
+    const list = kind === 'note' ? cache.notes : (cache.photos || []);
+    const it = list.find(x => x.id === id);
+    const title = it ? (kind === 'note' ? it.title : it.caption || 'Photo') : 'Item';
+    binLocally(kind, id, title, 0);
+    if (kind === 'note') cache.notes = cache.notes.filter(x => x.id !== id);
+    else cache.photos = (cache.photos || []).filter(x => x.id !== id);
+    recountCategories();
+    enqueue({ kind: 'bin', item: kind, id: id, title: title });
+  }
+
+  const binText = () => 'In the bin for ' + (cache.binDays || 3) + ' days, then gone.';
 
   function updateSyncState() {
     const btn = $('#syncBtn');
@@ -457,12 +585,17 @@
         : r.due_date ? 'Due ' + relDayLower(r.due_date) : '';
       const extra = r.message ? ' ' + r.message : '';
       if (r.kind === 'queued') toast('Saved for later', 'It will be sorted when your PC is on.');
-      else if (r.kind === 'task') toast('Task added: ' + r.title, (whenTxt || 'Backlog') + '.' + extra);
-      else if (r.kind === 'rescheduled') toast('Moved: ' + r.title, whenTxt + '.' + extra);
+      else if (r.kind === 'task' && (r.horizon === 'long' || r.parts)) toast((r.horizon === 'long' ? 'Long-term plan: ' : 'Task added: ') + r.title, r.message || '');
+      else if (r.kind === 'task') toast('Task added: ' + r.title, (whenTxt || 'Anytime') + '.' + extra);
+      else if (r.kind === 'rescheduled') toast('Moved: ' + r.title, whenTxt ? whenTxt + '.' + extra : (r.message || ''));
+      else if (r.kind === 'split') toast('Split: ' + r.title, r.parts + ' parts.' + extra);
+      else if (r.kind === 'logged') toast('Logged as done: ' + r.title, 'In Short term, Done.');
+      else if (r.kind === 'binned') toast('Moved to the bin: ' + r.title, binText());
       else if (r.kind === 'note') toast('Note saved: ' + r.title, (r.category ? 'In ' + r.category + '. ' : '') + (r.tags || []).map(x => '#' + x).join(' '));
       else if (r.kind === 'category') toast('Category: ' + r.title, r.message || '');
       else if (r.kind === 'completed') toast('Marked done: ' + r.title, '');
       else if (r.kind === 'cancelled') toast('Removed: ' + r.title, '');
+      else if (r.kind === 'updated') toast('Updated: ' + r.title, r.message || '');
       else if (r.kind === 'unclear') toast('Not sure what you meant', r.title + '. ' + (r.message || ''), true);
       else if (r.kind === 'error') toast('Could not save: ' + r.title, r.message, true);
     });
@@ -471,44 +604,88 @@
 
   /* ---------------- Rendering ---------------- */
 
+  const hz = t => (t.horizon === 'long' ? 'long' : 'short');
+  const kidsOf = id => cache.tasks.filter(t => t.parent_id === id && t.status !== 'binned')
+    .sort((a, b) => (Number(a.part_no) || 0) - (Number(b.part_no) || 0));
+  const hasKids = t => cache.tasks.some(k => k.parent_id === t.id);
+  const parentOf = t => (t.parent_id ? cache.tasks.find(p => p.id === t.parent_id) : null);
   const openTasks = () => cache.tasks.filter(t => t.status === 'open');
+  const leaves = () => cache.tasks.filter(t => !hasKids(t));
+  const metaOf = t => { try { return t.meta ? JSON.parse(t.meta) : {}; } catch (e) { return {}; } };
   const sortKey = t => t.block_start || ((t.due_date || '9999-12-31') + ' 99:99');
   const byTime = (a, b) => sortKey(a).localeCompare(sortKey(b));
+  const dayKey = t => (t.block_start ? t.block_start.slice(0, 10) : t.due_date || '');
   const isLate = t => t.status === 'open' &&
     ((t.due_date && t.due_date < today()) || (t.block_start && t.block_start.slice(0, 10) < today()));
   const addTaskButton = '<p class="add-row"><button class="pill" type="button" data-add-task>Add a task by hand</button></p>';
 
+  /* Short term: single tasks, parts that have a time or left their plan, and short-term plans (as one card). */
+  function shortItems() {
+    const out = [];
+    openTasks().forEach(t => {
+      if (hz(t) !== 'short') return;
+      if (hasKids(t)) { out.push(t); return; }
+      const p = parentOf(t);
+      if (p && p.status !== 'binned' && hz(p) === 'short' && !t.block_start && !t._finding) return;   // shown inside its plan
+      out.push(t);
+    });
+    return out;
+  }
+
+  function partLabel(t) {
+    const p = parentOf(t);
+    return p ? 'Part ' + esc(t.part_no || '') + ' of ' + esc(p.title) : '';
+  }
+
   function taskRow(t, opts) {
     opts = opts || {};
     const done = t.status === 'done';
+    const isPart = Boolean(t.parent_id);
     const time = t._finding ? '<small>finding a slot</small>'
-      : t.block_start ? esc(hm(t.block_start)) + '<small>' + esc(hm(t.block_end)) + '</small>'
+      : t.block_start ? esc(hm(t.block_start)) + '<small>' + esc(opts.inPlan ? relDay(t.block_start) : hm(t.block_end)) + '</small>'
+      : opts.inPlan ? '<small>Part</small>' + esc(t.part_no || '')
+      : done && opts.doneList ? esc(hm(t.completed_at)) + '<small>done</small>'
       : '<small>' + (t.due_date ? 'due' : 'no time') + '</small>';
     const meta = [];
     if (t._local) meta.push('Saving');
+    if (isPart && !opts.inPlan) meta.push(partLabel(t));
+    const plan = opts.inPlan ? parentOf(t) : null;
+    if (plan && !done && hz(t) !== hz(plan)) meta.push('<span class="hz">' + (hz(t) === 'short' ? 'In short term' : 'In long term') + '</span>');
+    if (t.logged) meta.push('<span class="tag-unplanned">Unplanned</span>');
     if (opts.showDay && t.block_start) meta.push(esc(relDay(t.block_start)));
-    if (t.due_date) {
+    if (t.due_date && !(opts.inPlan && parentOf(t) && parentOf(t).due_date === t.due_date)) {
       const late = !done && t.due_date < today();
       meta.push('<span class="' + (late ? 'due-late' : '') + '">Due ' + esc(relDayLower(t.due_date)) + '</span>');
     }
-    if (done && t.completed_at) meta.push('Done ' + esc(hm(t.completed_at)));
+    if (done && t.completed_at && !opts.doneList) meta.push('Done ' + esc(relDayLower(t.completed_at)) + ' ' + esc(hm(t.completed_at)));
+    if (done && opts.doneList) meta.push(t.area === 'work' ? 'Work' : 'Personal');
     if (!done && (t.importance === 'important' || t.importance === 'event')) meta.unshift('<span class="lvl lvl-' + t.importance + '">' + levelName(t.importance) + '</span>');
     if (!done && t.importance === 'quiet' && t.block_start) meta.push('no alerts');
+    const scene = metaOf(t).line ? (metaOf(t).description || '') : '';
     const isOpen = expanded.has(t.id) && !t._local && !selecting;
     const sel = selecting === 'tasks' && !t._local;
-    return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + (sel && selected.has(t.id) ? ' selected' : '') + '" data-id="' + esc(t.id) + '">' +
+    let actions = '';
+    if (isOpen) {
+      const acts = ['<button class="pill" type="button" data-act="edit">Edit</button>',
+        '<button class="pill" type="button" data-act="' + (done ? 'reopen' : 'done') + '">' + (done ? 'Reopen' : 'Mark done') + '</button>'];
+      if (!done && !isPart) acts.push('<button class="pill" type="button" data-act="split">Split into parts</button>');
+      if (!done) acts.push(hz(t) === 'long'
+        ? '<button class="pill" type="button" data-act="to-short">Move to short term</button>'
+        : '<button class="pill" type="button" data-act="to-long">Move to long term</button>');
+      acts.push('<button class="pill danger" type="button" data-act="delete">' + (isPart ? 'Remove part' : 'Delete task') + '</button>');
+      actions = '<div class="more">' +
+        (t.details ? '<p>' + esc(t.details) + '</p>' : '') +
+        '<p class="meta">' + (t.area === 'work' ? 'Work' : 'Personal') + ', ' + (hz(t) === 'long' ? 'long term' : 'short term') +
+          ', added ' + esc(relDayLower(t.created)) + ' ' + esc(hm(t.created)) + '</p>' +
+        '<div class="row-actions">' + acts.join('') + '</div></div>';
+    }
+    return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + (isPart ? ' part' : '') + (sel && selected.has(t.id) ? ' selected' : '') + '" data-id="' + esc(t.id) + '">' +
       '<div class="time">' + time + '</div>' +
       '<div class="body">' +
         '<button class="title" type="button" data-act="' + (sel ? 'select' : 'toggle') + '" aria-expanded="' + isOpen + '">' + esc(t.title) + '</button>' +
+        (scene && !isOpen ? '<p class="scene">' + esc(scene) + '</p>' : '') +
         (meta.length ? '<p class="meta">' + meta.join(', ') + '</p>' : '') +
-        (isOpen ? '<div class="more">' +
-          (t.details ? '<p>' + esc(t.details) + '</p>' : '') +
-          '<p class="meta">' + (t.area === 'work' ? 'Work' : 'Personal') + ', added ' + esc(relDayLower(t.created)) + ' ' + esc(hm(t.created)) + '</p>' +
-          '<div class="row-actions">' +
-            '<button class="pill" type="button" data-act="edit">Edit</button>' +
-            '<button class="pill" type="button" data-act="' + (done ? 'reopen' : 'done') + '">' + (done ? 'Reopen' : 'Mark done') + '</button>' +
-            '<button class="pill danger" type="button" data-act="delete">Delete task</button>' +
-          '</div></div>' : '') +
+        actions +
       '</div>' +
       (t._local ? '<span class="check" aria-hidden="true"></span>'
         : sel ? '<button class="sel" type="button" data-act="select" aria-pressed="' + selected.has(t.id) + '" aria-label="Select ' + esc(t.title) + '"><span></span></button>'
@@ -517,9 +694,53 @@
     '</div>';
   }
 
+  /* A task with parts: one card with progress, opens into its parts. */
+  function planCard(p, opts) {
+    opts = opts || {};
+    const kids = kidsOf(p.id);
+    const nDone = kids.filter(k => k.status === 'done').length;
+    const pct = kids.length ? Math.round(nDone / kids.length * 100) : 0;
+    const done = p.status === 'done';
+    const isOpen = expandedPlans.has(p.id) || opts.open;
+    const sel = selecting === 'tasks' && !p._local;
+    const scheduled = kids.filter(k => k.status === 'open' && k.block_start).sort(byTime)[0];
+    const away = kids.filter(k => k.status === 'open' && hz(k) !== hz(p)).length;
+    const meta = [nDone + ' of ' + kids.length + ' done'];
+    if (p._local) meta.unshift('Saving');
+    if (p.due_date) meta.push('<span class="' + (isLate(p) ? 'due-late' : '') + '">Due ' + esc(relDayLower(p.due_date)) + '</span>');
+    if (scheduled) meta.push('next: ' + esc(relDay(scheduled.block_start)) + ' ' + esc(hm(scheduled.block_start)));
+    if (away) meta.push(away + ' in ' + (hz(p) === 'long' ? 'short term' : 'long term'));
+    let body = '';
+    if (isOpen) {
+      const acts = [];
+      if (!done && kids.length < 10 && !metaOf(p).kind) acts.push('<button class="pill" type="button" data-act="add-parts">Add parts</button>');
+      acts.push('<button class="pill" type="button" data-act="edit">Edit</button>');
+      if (!done) acts.push(hz(p) === 'long'
+        ? '<button class="pill" type="button" data-act="to-short">Move to short term</button>'
+        : '<button class="pill" type="button" data-act="to-long">Move to long term</button>');
+      acts.push(done ? '<button class="pill" type="button" data-act="reopen">Reopen</button>'
+        : '<button class="pill" type="button" data-act="done">Mark all done</button>');
+      acts.push('<button class="pill danger" type="button" data-act="delete">Delete plan</button>');
+      body = '<div class="plan-parts">' + kids.map(k => taskRow(k, { inPlan: true })).join('') + '</div>' +
+        (selecting ? '' : (p.details ? '<p class="plan-details">' + esc(p.details) + '</p>' : '') +
+          '<div class="row-actions plan-actions">' + acts.join('') + '</div>');
+    }
+    return '<div class="plan ' + esc(p.area) + (done ? ' done' : '') + (sel && selected.has(p.id) ? ' selected' : '') + (isOpen ? ' open' : '') + '" data-id="' + esc(p.id) + '">' +
+      '<div class="plan-top">' +
+        '<button class="plan-head" type="button" data-act="' + (sel ? 'select' : 'toggle-plan') + '" aria-expanded="' + isOpen + '">' +
+          '<span class="plan-title">' + esc(p.title) + '</span>' +
+          '<span class="plan-meta">' + meta.join(', ') + '</span>' +
+          '<span class="progress" aria-hidden="true"><i style="width:' + pct + '%"></i></span>' +
+        '</button>' +
+        (sel ? '<button class="sel" type="button" data-act="select" aria-pressed="' + selected.has(p.id) + '" aria-label="Select ' + esc(p.title) + '"><span></span></button>' : '') +
+      '</div>' + body + '</div>';
+  }
+
+  const itemRow = (t, opts) => (hasKids(t) ? planCard(t, opts) : taskRow(t, opts));
+
   function group(title, tasks, opts, cls) {
     if (!tasks.length) return '';
-    return '<div class="group ' + (cls || '') + '"><h2>' + esc(title) + '</h2>' + tasks.map(t => taskRow(t, opts)).join('') + '</div>';
+    return '<div class="group ' + (cls || '') + '"><h2>' + esc(title) + '</h2>' + tasks.map(t => itemRow(t, opts)).join('') + '</div>';
   }
 
   function failedBlock() {
@@ -550,9 +771,18 @@
       '<p class="review-note">' + esc(seen) + ' Recordings are turned into text and sorted when it is on.</p></div>';
   }
 
+  function binCount() { return (cache.bin || []).length; }
+
   function selectBar(kind) {
+    const bin = '<button class="text-btn" type="button" data-open-bin>Bin' + (binCount() ? ' (' + binCount() + ')' : '') + '</button>';
     if (selecting === kind) return '<div class="list-tools"><span class="sel-hint">Tap items to select them</span></div>';
-    return '<div class="list-tools"><button class="text-btn" type="button" data-select-mode="' + kind + '">Select</button></div>';
+    return '<div class="list-tools"><span class="lp-hint">Long-press to select</span>' +
+      '<button class="text-btn" type="button" data-select-mode="' + kind + '">Select</button>' + bin + '</div>';
+  }
+
+  function shortNav() {
+    const b = (v, label) => '<button type="button" class="subtab" data-view="' + v + '" aria-pressed="' + (view === v) + '">' + label + '</button>';
+    return '<div class="subtabs" role="group" aria-label="Short term">' + b('today', 'Today') + b('week', 'Week') + b('done', 'Done') + '</div>';
   }
 
   function renderActionBar() {
@@ -560,18 +790,21 @@
     document.body.classList.toggle('selecting', Boolean(selecting));
     if (!selecting) { bar.hidden = true; return; }
     const n = selected.size;
+    const dis = n ? '' : ' disabled';
     bar.hidden = false;
     bar.innerHTML = '<span class="sel-count">' + n + ' selected</span>' +
       (selecting === 'tasks'
-        ? '<button class="pill" type="button" data-bulk="done"' + (n ? '' : ' disabled') + '>Mark done</button>'
-        : '<button class="pill" type="button" data-bulk="move"' + (n ? '' : ' disabled') + '>Move to…</button>') +
-      '<button class="pill danger" type="button" data-bulk="delete"' + (n ? '' : ' disabled') + '>Delete</button>' +
+        ? '<button class="pill" type="button" data-bulk="done"' + dis + '>Mark done</button>' +
+          '<button class="pill" type="button" data-bulk="horizon"' + dis + '>' + (view === 'long' ? 'To short term' : 'To long term') + '</button>'
+        : '<button class="pill" type="button" data-bulk="move"' + dis + '>Move to…</button>') +
+      '<button class="pill danger" type="button" data-bulk="delete"' + dis + '>Delete</button>' +
       '<button class="text-btn" type="button" data-bulk="cancel">Done</button>';
   }
 
-  function startSelecting(kind) {
+  function startSelecting(kind, first) {
     selecting = kind;
     selected.clear();
+    if (first) selected.add(first);
     expanded.clear();
     render();
   }
@@ -585,27 +818,26 @@
   function deleteSelected() {
     const ids = Array.from(selected);
     if (selecting === 'tasks') {
-      ids.forEach(id => setTaskStatus(id, 'cancelled'));
-      toast(ids.length === 1 ? 'Task deleted' : ids.length + ' tasks deleted', 'Their calendar blocks are removed.');
+      ids.forEach(id => binTask(id));
+      toast(ids.length === 1 ? 'Moved to the bin' : ids.length + ' tasks moved to the bin', binText() + ' Calendar blocks are removed.');
     } else {
-      ids.forEach(id => {
-        if (/^P-/.test(id)) { cache.photos = (cache.photos || []).filter(p => p.id !== id); enqueue({ kind: 'photo_delete', id: id }); }
-        else { cache.notes = cache.notes.filter(n => n.id !== id); enqueue({ kind: 'note_delete', id: id }); }
-      });
-      recountCategories();
+      ids.forEach(id => binItem(/^P-/.test(id) ? 'photo' : 'note', id));
       save(KEYS.cache, cache);
-      toast(ids.length === 1 ? 'Deleted' : ids.length + ' items deleted', 'The files go to the Drive bin, where you can restore them for 30 days.');
+      toast(ids.length === 1 ? 'Moved to the bin' : ids.length + ' items moved to the bin', binText());
     }
+    save(KEYS.cache, cache);
     stopSelecting();
   }
 
   function renderToday() {
     const t0 = today();
-    const open = openTasks();
-    const late = open.filter(isLate).sort(byTime);
+    const items = shortItems();
+    const late = items.filter(isLate).sort(byTime);
     const lateIds = new Set(late.map(t => t.id));
-    const list = open.filter(t => !lateIds.has(t.id) && (t.block_start ? t.block_start.slice(0, 10) : t.due_date) === t0).sort(byTime);
-    const done = cache.tasks.filter(t => t.status === 'done' && String(t.completed_at).slice(0, 10) === t0).sort(byTime);
+    const list = items.filter(t => !lateIds.has(t.id) && dayKey(t) === t0).sort(byTime);
+    const done = leaves().filter(t => t.status === 'done' && String(t.completed_at).slice(0, 10) === t0)
+      .sort((a, b) => String(a.completed_at).localeCompare(String(b.completed_at)));
+    const anytime = items.filter(t => !dayKey(t) && !t._finding);
 
     const attn = late.length === 1 ? ' needs attention' : ' need attention';
     $('#dayTitle').textContent = longDay(t0);
@@ -621,37 +853,81 @@
     }
     html += group('Needs attention', late, { showDay: true }, 'late');
     html += group('Today', list);
-    const anytime = open.filter(t => !t.block_start && !t.due_date && !t._finding);
     html += group('Done today', done);
     html += group('Anytime (no time limit)', anytime);
     if (configured() && !late.length && !list.length && !done.length && !anytime.length && !(cache.pending || []).length) {
       html += '<div class="empty"><strong>Nothing planned today</strong>Tap the red button and say what you need to do, ' +
         'for example: "Send the supplier report to Maria by Friday."</div>';
     }
-    $('#view-today').innerHTML = selectBar('tasks') + html + (selecting ? '' : addTaskButton);
+    $('#view-today').innerHTML = shortNav() + selectBar('tasks') + html + (selecting ? '' : addTaskButton);
   }
 
   function renderWeek() {
     const t0 = today();
-    const open = openTasks().filter(t => !isLate(t));
+    const open = shortItems().filter(t => !isLate(t));
     const days = [];
     for (let i = 0; i < 7; i++) days.push(addDays(t0, i));
     const end = addDays(t0, 7);
     let html = '';
     days.forEach(d => {
-      const items = open.filter(t => (t.block_start ? t.block_start.slice(0, 10) : t.due_date) === d).sort(byTime);
+      const items = open.filter(t => dayKey(t) === d).sort(byTime);
       const label = d === t0 ? 'Today' : d === addDays(t0, 1) ? 'Tomorrow' : longDay(d);
       html += group(label, items);
     });
-    const later = open.filter(t => { const k = t.block_start ? t.block_start.slice(0, 10) : t.due_date; return k && k >= end; }).sort(byTime);
-    const backlog = open.filter(t => !t.block_start && !t.due_date);
+    const later = open.filter(t => { const k = dayKey(t); return k && k >= end; }).sort(byTime);
+    const backlog = open.filter(t => !dayKey(t));
     html += group('Later', later, { showDay: true });
     html += group('Anytime (no time limit)', backlog);
-    const count = open.filter(t => { const k = t.block_start ? t.block_start.slice(0, 10) : t.due_date; return k && k < end; }).length;
+    const count = open.filter(t => { const k = dayKey(t); return k && k < end; }).length;
     $('#dayTitle').textContent = 'Next 7 days';
     $('#daySub').textContent = count ? count + (count === 1 ? ' task planned' : ' tasks planned') : 'Nothing planned';
     if (!html) html = '<div class="empty"><strong>A clear week</strong>New tasks you record will land here in free time slots.</div>';
-    $('#view-week').innerHTML = selectBar('tasks') + html + (selecting ? '' : addTaskButton);
+    $('#view-week').innerHTML = shortNav() + selectBar('tasks') + html + (selecting ? '' : addTaskButton);
+  }
+
+  function renderDone() {
+    const since = addDays(today(), -30);
+    const done = leaves().filter(t => t.status === 'done' && String(t.completed_at).slice(0, 10) >= since)
+      .sort((a, b) => String(b.completed_at).localeCompare(String(a.completed_at)));
+    const days = [];
+    done.forEach(t => { const d = String(t.completed_at).slice(0, 10); if (days.indexOf(d) === -1) days.push(d); });
+    const week = done.filter(t => String(t.completed_at).slice(0, 10) >= weekStart(0)).length;
+    $('#dayTitle').textContent = 'Done';
+    $('#daySub').textContent = week + (week === 1 ? ' task' : ' tasks') + ' finished this week';
+    let html = '<p class="add-row first"><button class="pill" type="button" data-log-done>Log a done task</button></p>';
+    days.forEach(d => {
+      const label = d === today() ? 'Today' : d === addDays(today(), -1) ? 'Yesterday' : longDay(d);
+      html += group(label, done.filter(t => String(t.completed_at).slice(0, 10) === d), { doneList: true });
+    });
+    if (!done.length) html += '<div class="empty"><strong>Nothing finished in the last 30 days</strong>Tick tasks off, or log something you did: say "I just finished…" or use the button above.</div>';
+    $('#view-done').innerHTML = shortNav() + selectBar('tasks') + html;
+  }
+
+  function renderLong() {
+    const open = openTasks().filter(t => hz(t) === 'long');
+    const plans = open.filter(t => hasKids(t)).sort((a, b) => String(a.due_date || '9999').localeCompare(String(b.due_date || '9999')) || String(a.created).localeCompare(String(b.created)));
+    const singles = open.filter(t => {
+      if (hasKids(t)) return false;
+      const p = parentOf(t);
+      return !(p && p.status !== 'binned' && hz(p) === 'long');
+    }).sort(byTime);
+    const finished = cache.tasks.filter(t => t.status === 'done' && hz(t) === 'long' && !t.parent_id && hasKids(t))
+      .sort((a, b) => String(b.completed_at).localeCompare(String(a.completed_at)));
+    $('#dayTitle').textContent = 'Long term';
+    $('#daySub').textContent = plans.length || singles.length
+      ? plans.length + (plans.length === 1 ? ' plan' : ' plans') + ', ' + singles.length + (singles.length === 1 ? ' task' : ' tasks')
+      : 'Goals and projects without a date';
+    let html = selectBar('tasks') +
+      (selecting ? '' : '<div class="long-tools"><button class="pill" type="button" data-add-long>Add a long-term plan</button>' +
+        '<button class="pill" type="button" data-import>Import a shooting plan</button></div>');
+    html += group('Plans', plans);
+    html += group('Tasks', singles);
+    if (finished.length) html += group('Finished plans', finished);
+    if (!plans.length && !singles.length && !finished.length) {
+      html += '<div class="empty"><strong>No long-term plans yet</strong>Say "Long-term plan: read Atomic Habits, split into 10 parts", ' +
+        'add one by hand, or import a shooting plan. Move single parts to short term when you want to do them.</div>';
+    }
+    $('#view-long').innerHTML = html;
   }
 
   function photoItem(p, local) {
@@ -757,12 +1033,13 @@
     const s = weekStart(offset);
     const e = addDays(s, 7);
     const inW = x => { const d = String(x || '').slice(0, 10); return d && d >= s && d < e; };
-    const ts = cache.tasks.filter(t => t.area === area && t.status !== 'cancelled' && !t._local);
+    const ts = leaves().filter(t => t.area === area && t.status !== 'cancelled' && t.status !== 'binned' && !t._local);
     const done = ts.filter(t => t.status === 'done' && inW(t.completed_at));
     return {
-      added: ts.filter(t => inW(t.created)).length,
+      added: ts.filter(t => inW(t.created) && !t.logged).length,
       planned: ts.filter(t => inW(t.block_start || t.due_date)).length,
       done: done.length,
+      unplanned: done.filter(t => t.logged).length,
       onTime: done.filter(t => {
         const deadline = t.due_date || String(t.block_end || '').slice(0, 10);
         return !deadline || String(t.completed_at).slice(0, 10) <= deadline;
@@ -774,26 +1051,75 @@
     const row = area => {
       const s = weekStats(offset, area);
       return '<tr><td class="area-' + area + '">' + (area === 'work' ? 'Work' : 'Personal') + '</td>' +
-        '<td>' + s.added + '</td><td>' + s.planned + '</td><td>' + s.done + '</td><td>' + s.onTime + '</td></tr>';
+        '<td>' + s.planned + '</td><td>' + s.done + '</td><td>' + s.unplanned + '</td><td>' + s.onTime + '</td></tr>';
     };
     return '<div class="group"><h2>' + esc(title) + '</h2><table class="review-table"><thead><tr>' +
-      '<th>Area</th><th>Added</th><th>Planned</th><th>Done</th><th>On time</th></tr></thead><tbody>' +
+      '<th>Area</th><th>Planned</th><th>Done</th><th>Unplanned</th><th>On time</th></tr></thead><tbody>' +
       row('work') + row('personal') + '</tbody></table></div>';
   }
 
+  const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const fullName = t => { const p = parentOf(t); return (p ? p.title + ' · ' : '') + t.title; };
+
+  function miniList(tasks, max, line) {
+    if (!tasks.length) return '<p class="review-note">None.</p>';
+    return '<ul class="mini">' + tasks.slice(0, max).map(line).join('') + '</ul>' +
+      (tasks.length > max ? '<p class="review-note">and ' + (tasks.length - max) + ' more</p>' : '');
+  }
+
   function renderReview() {
-    const w = weekStats(0, 'work');
-    const p = weekStats(0, 'personal');
-    const lateNow = openTasks().filter(isLate).length;
-    $('#dayTitle').textContent = 'Review';
-    $('#daySub').textContent = 'Week starting ' + shortDay(weekStart(0));
+    const s = weekStart(reviewWeek), e = addDays(s, 7);
+    const isThis = reviewWeek === 0;
+    const inW = (x, a, b) => { const d = String(x || '').slice(0, 10); return d && d >= a && d < b; };
+    const done = leaves().filter(t => t.status === 'done' && inW(t.completed_at, s, e))
+      .sort((a, b) => String(a.completed_at).localeCompare(String(b.completed_at)));
+    const unplanned = done.filter(t => t.logged).length;
+    const work = done.filter(t => t.area === 'work').length;
+    const plans = cache.tasks.filter(t => hz(t) === 'long' && !t.parent_id && hasKids(t) && t.status === 'open');
+    const open = leaves().filter(t => t.status === 'open');
+    const late = open.filter(isLate).sort(byTime);
+    const rest = isThis ? open.filter(t => !isLate(t) && inW(dayKey(t), today(), e)).sort(byTime) : [];
+    const nextW = open.filter(t => inW(dayKey(t), e, addDays(e, 7))).sort(byTime);
+    const w = cache.weekly || { on: true, day: 0, time: '18:00' };
 
-    let html = '<div class="group"><h2>This week so far</h2>' +
-      '<p class="big-number">' + (w.done + p.done) + ' done of ' + (w.planned + p.planned) + ' planned</p>' +
-      '<p class="review-note">' + (lateNow ? lateNow + ' open ' + (lateNow === 1 ? 'task is' : 'tasks are') + ' past the deadline or missed their block.' : 'Nothing is overdue.') + '</p></div>';
-    html += statsTable('This week', 0);
-    html += statsTable('Last week', -1);
+    $('#dayTitle').textContent = 'Weekly review';
+    $('#daySub').textContent = shortDay(s) + ' to ' + shortDay(addDays(s, 6));
 
+    let html = '<div class="week-nav">' +
+      '<button class="pill" type="button" data-week="-1" aria-label="Previous week">‹ Earlier</button>' +
+      '<span>' + (isThis ? 'This week' : reviewWeek === -1 ? 'Last week' : (-reviewWeek) + ' weeks ago') + '</span>' +
+      '<button class="pill" type="button" data-week="1"' + (isThis ? ' disabled' : '') + ' aria-label="Next week">Later ›</button></div>';
+
+    html += '<div class="group"><h2>Finished</h2>' +
+      '<p class="big-number">' + done.length + (done.length === 1 ? ' task' : ' tasks') + '</p>' +
+      '<p class="review-note">' + (done.length - unplanned) + ' planned, ' + unplanned + ' unplanned. ' + work + ' work, ' + (done.length - work) + ' personal.</p>' +
+      miniList(done.slice().reverse(), 12, t => '<li><span class="dot ' + esc(t.area) + '"></span>' + esc(fullName(t)) +
+        (t.logged ? ' <span class="tag-unplanned">Unplanned</span>' : '') + '<small>' + esc(shortDay(t.completed_at)) + '</small></li>') + '</div>';
+
+    html += '<div class="group"><h2>Long-term plans</h2>' + (plans.length ? plans.map(p => {
+      const kids = kidsOf(p.id);
+      const kd = kids.filter(k => k.status === 'done');
+      const wk = kd.filter(k => inW(k.completed_at, s, e)).length;
+      return '<div class="plan-progress"><div><b>' + esc(p.title) + '</b><small>' + kd.length + ' of ' + kids.length + ' parts done' +
+        (wk ? ', ' + wk + ' this week' : '') + '</small></div>' +
+        '<span class="progress"><i style="width:' + (kids.length ? Math.round(kd.length / kids.length * 100) : 0) + '%"></i></span></div>';
+    }).join('') : '<p class="review-note">No long-term plans yet.</p>') + '</div>';
+
+    html += '<div class="group late"><h2>Overdue (' + late.length + ')</h2>' +
+      miniList(late, 8, t => '<li><span class="dot ' + esc(t.area) + '"></span>' + esc(fullName(t)) + '<small>' + esc(t.due_date ? 'due ' + shortDay(t.due_date) : shortDay(t.block_start)) + '</small></li>') + '</div>';
+    if (isThis) {
+      html += '<div class="group"><h2>Rest of this week (' + rest.length + ')</h2>' +
+        miniList(rest, 8, t => '<li><span class="dot ' + esc(t.area) + '"></span>' + esc(fullName(t)) + '<small>' + esc(relDay(dayKey(t))) + (t.block_start ? ' ' + esc(hm(t.block_start)) : '') + '</small></li>') + '</div>';
+    }
+    html += '<div class="group"><h2>' + (isThis ? 'Next week' : 'The week after') + ' (' + nextW.length + ')</h2>' +
+      miniList(nextW, 8, t => '<li><span class="dot ' + esc(t.area) + '"></span>' + esc(fullName(t)) + '<small>' + esc(shortDay(dayKey(t))) + (t.block_start ? ' ' + esc(hm(t.block_start)) : '') + '</small></li>') + '</div>';
+
+    html += '<div class="group"><h2>Summary note</h2><p class="review-note">' +
+      (w.on ? 'Reminder: every ' + DAY_NAMES[w.day] + ' at ' + esc(w.time) + '. A summary is saved to Drive after that.' : 'The weekly reminder is off.') +
+      ' Change it in Settings, Reminder setup.</p>' +
+      '<p class="add-row first"><button class="pill" type="button" data-save-summary>Save this week\'s summary to Drive</button></p></div>';
+
+    html += statsTable(isThis ? 'This week by area' : 'That week by area', reviewWeek);
     const weeks = [];
     for (let i = -7; i <= 0; i++) weeks.push({ s: weekStart(i), w: weekStats(i, 'work').done, p: weekStats(i, 'personal').done });
     const max = Math.max(1, ...weeks.map(x => x.w + x.p));
@@ -808,11 +1134,14 @@
 
   function render() {
     document.querySelectorAll('.view').forEach(v => { v.hidden = v.id !== 'view-' + view; });
+    const tabOf = v => (v === 'week' || v === 'done' ? 'today' : v);
     document.querySelectorAll('.tab').forEach(b => {
-      if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+      if (b.dataset.view === tabOf(view)) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
     if (view === 'today') renderToday();
     else if (view === 'week') renderWeek();
+    else if (view === 'done') renderDone();
+    else if (view === 'long') renderLong();
     else if (view === 'notes') renderNotes();
     else renderReview();
     renderActionBar();
@@ -1063,10 +1392,23 @@
     return { date: dayStr(d), time: pad(d.getHours()) + ':' + pad(d.getMinutes()) };
   }
 
+  let editingPlan = false;       // the task being edited has parts: no time block of its own
+
   function showWhenFields() {
+    const long = radio('edHorizon') === 'long';
+    const parts = !editing && Number($('#edParts').value) >= 2;
+    const noBlock = long || parts || editingPlan;
+    $('#edWhenSet').hidden = noBlock;
+    $('#edLevelSet').hidden = noBlock;
+    $('#edLevelText').hidden = noBlock;
     const w = radio('edWhen');
-    $('#edTimeFields').hidden = w !== 'time';
-    $('#edAutoFields').hidden = w !== 'auto';
+    $('#edTimeFields').hidden = noBlock || w !== 'time';
+    $('#edAutoFields').hidden = noBlock || w !== 'auto';
+    const info = $('#edPlanInfo');
+    info.hidden = !noBlock;
+    info.textContent = editingPlan ? 'This task has ' + kidsOf(editing.id).length + ' parts. Give the parts a time instead.'
+      : parts ? 'The parts start without a time. Give them a time or move them to short term one by one.'
+      : long ? 'Long-term tasks have no time block. Move them, or their parts, to short term when you want to do them.' : '';
   }
 
   let fromNote = null;           // note being turned into a task
@@ -1078,14 +1420,21 @@
 
   function openEditor(task, prefill) {
     editing = task || null;
+    prefill = prefill || null;
     fromNote = prefill && prefill.noteId ? prefill.noteId : null;
+    editingPlan = Boolean(task && hasKids(task));
     const has = task && task.block_start;
     const nh = nextHalfHour();
-    $('#edHeading').textContent = task ? 'Edit task' : fromNote ? 'Make it a task' : 'New task';
+    $('#edHeading').textContent = prefill && prefill.moveShort ? 'Move to short term'
+      : task ? (editingPlan ? 'Edit plan' : task.parent_id ? 'Edit part' : 'Edit task')
+      : fromNote ? 'Make it a task' : prefill && prefill.horizon === 'long' ? 'New long-term plan' : 'New task';
+    setRadio('edHorizon', prefill && prefill.moveShort ? 'short' : task ? hz(task) : prefill && prefill.horizon ? prefill.horizon : view === 'long' ? 'long' : 'short');
+    $('#edParts').value = '0';
+    $('#edPartsRow').hidden = Boolean(task);
     $('#edTitle').value = task ? task.title : prefill ? prefill.title : '';
     $('#edDetails').value = task ? task.details : prefill ? prefill.details : '';
     setRadio('edArea', task ? task.area : prefill ? prefill.area : 'personal');
-    setRadio('edWhen', task ? (has ? 'time' : 'none') : prefill ? 'auto' : 'time');
+    setRadio('edWhen', prefill && prefill.moveShort ? 'auto' : task ? (has ? 'time' : 'none') : prefill && prefill.noteId ? 'auto' : 'time');
     $('#edDate').value = has ? task.block_start.slice(0, 10) : nh.date;
     $('#edStart').value = has ? hm(task.block_start) : nh.time;
     $('#edEnd').value = has ? hm(task.block_end) : addMinutesHM(nh.time, 30);
@@ -1095,7 +1444,8 @@
     $('#edError').textContent = '';
     setRadio('edLevel', task ? (task.importance || 'normal') : 'normal');
     showLevelText();
-    edOriginal = { when: radio('edWhen'), date: $('#edDate').value, start: $('#edStart').value, end: $('#edEnd').value, level: radio('edLevel') };
+    edOriginal = { when: task ? (has ? 'time' : 'none') : radio('edWhen'), date: $('#edDate').value, start: $('#edStart').value, end: $('#edEnd').value,
+                   level: radio('edLevel'), horizon: task ? hz(task) : '' };
     showWhenFields();
     if (typeof ed.showModal === 'function') ed.showModal(); else ed.setAttribute('open', '');
     if (!task) $('#edTitle').focus();
@@ -1106,9 +1456,17 @@
     const title = $('#edTitle').value.trim();
     if (!title) { err.textContent = 'Give the task a title.'; $('#edTitle').focus(); return; }
     const fields = { title: title, details: $('#edDetails').value.trim(), area: radio('edArea') || 'personal', due_date: $('#edDue').value || '' };
-    if (!editing || radio('edLevel') !== edOriginal.level) fields.importance = radio('edLevel') || 'normal';
-    const when = radio('edWhen');
-    if (when === 'time') {
+    const horizon = radio('edHorizon') || 'short';
+    if (!editing || horizon !== edOriginal.horizon) fields.horizon = horizon;
+    const parts = !editing ? Number($('#edParts').value) || 0 : 0;
+    if (parts >= 2) fields.parts = parts;
+    if (!editingPlan && horizon === 'short' && parts < 2 && (!editing || radio('edLevel') !== edOriginal.level)) fields.importance = radio('edLevel') || 'normal';
+    const when = editingPlan ? '' : horizon === 'long' || parts >= 2 ? 'none' : radio('edWhen');
+    if (!when) {
+      /* a plan: no time block of its own */
+    } else if (when === 'none' && horizon === 'long' && editing) {
+      /* moving to long term removes the block on the backend */
+    } else if (when === 'time') {
       const date = $('#edDate').value, start = $('#edStart').value;
       let end = $('#edEnd').value;
       if (!date || !start) { err.textContent = 'Pick a date and a start time.'; return; }
@@ -1125,18 +1483,21 @@
       if (editing && edOriginal.when === 'none') delete fields.when;
     }
 
+    if (!editing && when === 'none' && horizon === 'long') fields.when = 'none';
     if (editing) {
       const t = cache.tasks.find(x => x.id === editing.id);
       if (t) patchTask(t, fields);
       enqueue({ kind: 'update', id: editing.id, fields: fields });
+      if (fields.horizon && fields.horizon !== edOriginal.horizon) {
+        toast('Moved to ' + (fields.horizon === 'long' ? 'long term' : 'short term'), title);
+      }
     } else {
       const job = { kind: 'add', fields: fields, qid: newId() };
       cache.tasks.push(localTask(job));
+      if (parts >= 2) cache.tasks = cache.tasks.concat(localParts(cache.tasks[cache.tasks.length - 1], new Array(parts).fill(''), 0, job.qid));
       enqueue(job);
-      if (fromNote) {                 // the note became a task: remove the note
-        cache.notes = cache.notes.filter(n => n.id !== fromNote);
-        enqueue({ kind: 'note_delete', id: fromNote });
-        recountCategories();
+      if (fromNote) {                 // the note became a task: the note goes to the bin
+        binItem('note', fromNote);
         toast('Moved to tasks', fields.title);
         fromNote = null;
       }
@@ -1308,6 +1669,10 @@
         '</select></label></div>' +
         '<p class="hint r-text">' + esc(ruleText(r)) + '</p></fieldset>';
     }).join('') + '<p class="hint">Quiet tasks get no alerts. Alerts come from Google Calendar on your phone.</p>';
+    const w = cache.weekly || { on: true, day: 0, time: '18:00' };
+    $('#wkOn').checked = w.on !== false;
+    $('#wkDay').value = String(w.day);
+    $('#wkTime').value = w.time || '18:00';
     if (typeof remDlg.showModal === 'function') remDlg.showModal(); else remDlg.setAttribute('open', '');
   }
 
@@ -1324,6 +1689,414 @@
     });
     return out;
   }
+
+  /* ---------------- Split into parts ---------------- */
+
+  const splitDlg = $('#splitDlg');
+  let splitting = null;          // { task, adding, existing, min, max }
+
+  function splitNamesHtml(n, start) {
+    const old = Array.from(document.querySelectorAll('#splitNames input')).map(i => i.value);
+    let html = '';
+    for (let i = 0; i < n; i++) {
+      html += '<label>Part ' + (start + i + 1) + ' <input type="text" maxlength="120" autocomplete="off" placeholder="Part ' + (start + i + 1) + '" value="' + esc(old[i] || '') + '"></label>';
+    }
+    return html;
+  }
+
+  function setSplitCount(n) {
+    const sp = splitting;
+    n = Math.max(sp.min, Math.min(sp.max, n));
+    sp.n = n;
+    $('#splitCount').textContent = String(n);
+    $('#splitUnit').textContent = n === 1 ? 'part' : 'parts';
+    $('#splitMinus').disabled = n <= sp.min;
+    $('#splitPlus').disabled = n >= sp.max;
+    $('#splitNames').innerHTML = splitNamesHtml(n, sp.existing);
+  }
+
+  function openSplit(task, adding) {
+    const existing = kidsOf(task.id).length;
+    if (existing >= 10) { toast('This plan has 10 parts', 'That is the most. Remove one to add another.', true); return; }
+    splitting = { task: task, adding: adding || existing > 0, existing: existing, min: existing ? 1 : 2, max: 10 - existing };
+    $('#splitHeading').textContent = splitting.adding ? 'Add parts' : 'Split into parts';
+    $('#splitSave').textContent = splitting.adding ? 'Add' : 'Split';
+    $('#splitInfo').textContent = splitting.adding
+      ? '"' + task.title + '" has ' + existing + (existing === 1 ? ' part' : ' parts') + '. A task can have up to 10.'
+      : '"' + task.title + '": choose 2 to 10 parts.' + (task.block_start ? ' Its time block is removed; give the parts a time instead.' : '');
+    $('#splitNames').innerHTML = '';
+    setSplitCount(splitting.adding ? 1 : 4);
+    if (typeof splitDlg.showModal === 'function') splitDlg.showModal(); else splitDlg.setAttribute('open', '');
+  }
+
+  function saveSplit() {
+    const sp = splitting;
+    if (!sp) return;
+    const names = Array.from(document.querySelectorAll('#splitNames input')).map(i => i.value.trim());
+    const job = { kind: 'split', id: sp.task.id, parts: names, qid: newId() };
+    const t = cache.tasks.find(x => x.id === sp.task.id);
+    if (t) { t.block_start = ''; t.block_end = ''; cache.tasks = cache.tasks.concat(localParts(t, names, sp.existing, job.qid)); }
+    expandedPlans.add(sp.task.id);
+    expanded.delete(sp.task.id);
+    enqueue(job);
+    save(KEYS.cache, cache);
+    splitDlg.close();
+    splitting = null;
+    render();
+  }
+
+  $('#splitMinus').addEventListener('click', () => setSplitCount(splitting.n - 1));
+  $('#splitPlus').addEventListener('click', () => setSplitCount(splitting.n + 1));
+  $('#splitForm').addEventListener('submit', e => { e.preventDefault(); saveSplit(); });
+  $('#splitCancel').addEventListener('click', () => splitDlg.close());
+
+  /* ---------------- Log a done task ---------------- */
+
+  const logDlg = $('#logDlg');
+
+  function openLogDone() {
+    const now = new Date();
+    $('#logTitle').value = '';
+    $('#logDetails').value = '';
+    setRadio('logArea', 'personal');
+    $('#logDate').value = dayStr(now);
+    $('#logTime').value = pad(now.getHours()) + ':' + pad(now.getMinutes());
+    $('#logError').textContent = '';
+    if (typeof logDlg.showModal === 'function') logDlg.showModal(); else logDlg.setAttribute('open', '');
+    $('#logTitle').focus();
+  }
+
+  $('#logForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const title = $('#logTitle').value.trim();
+    if (!title) { $('#logError').textContent = 'Say what you finished.'; return; }
+    const at = ($('#logDate').value || today()) + ' ' + ($('#logTime').value || hm(stamp(new Date())));
+    const match = openTasks().find(t => !t._local && !hasKids(t) && t.title.toLowerCase() === title.toLowerCase());
+    if (match) {
+      setTaskStatus(match.id, 'done');
+      toast('Ticked off: ' + match.title, 'It was already on your list.');
+    } else {
+      const job = { kind: 'log_done', qid: newId(), fields: { title: title, details: $('#logDetails').value.trim(), area: radio('logArea') || 'personal', completed_at: at } };
+      cache.tasks.push(Object.assign(localTask({ qid: job.qid, fields: { title: title, area: job.fields.area, details: job.fields.details } }),
+        { status: 'done', completed_at: at, logged: true }));
+      enqueue(job);
+      toast('Logged as done: ' + title, 'Counts in your weekly review as unplanned.');
+    }
+    save(KEYS.cache, cache);
+    logDlg.close();
+    render();
+  });
+  $('#logCancel').addEventListener('click', () => logDlg.close());
+
+  /* ---------------- Bin ---------------- */
+
+  const binDlg = $('#binDlg');
+  const KIND_NAMES = { task: 'Task', note: 'Note', photo: 'Photo' };
+
+  function renderBin() {
+    const items = cache.bin || [];
+    const days = cache.binDays || 3;
+    $('#binInfo').textContent = items.length
+      ? 'Deleted tasks, notes and photos wait here for ' + days + ' days, then they are deleted for good.'
+      : 'The bin is empty. Deleted tasks, notes and photos wait here for ' + days + ' days.';
+    $('#binEmpty').hidden = !items.length;
+    $('#binEmpty').textContent = 'Empty bin';
+    delete $('#binEmpty').dataset.confirm;
+    $('#binRows').innerHTML = items.map(b => {
+      const left = Math.max(0, Math.ceil((parse(b.expires) - new Date()) / 86400000));
+      return '<div class="bin-row" data-bin="' + esc(b.id) + '">' +
+        '<div><span class="bin-kind">' + KIND_NAMES[b.kind] + '</span><b>' + esc(b.title) + '</b>' +
+        '<small>' + (b.parts ? 'With ' + b.parts + (b.parts === 1 ? ' part' : ' parts') + '. ' : '') +
+          'Deleted ' + esc(relDayLower(b.deleted_at)) + ' ' + esc(hm(b.deleted_at)) + '. ' +
+          (b._local ? 'Saving…' : left <= 1 ? 'Gone within a day.' : 'Gone in ' + left + ' days.') + '</small></div>' +
+        (b._local ? '' : '<div class="row-actions"><button class="pill" type="button" data-bin-act="restore">Restore</button>' +
+          '<button class="pill danger" type="button" data-bin-act="purge">Delete now</button></div>') +
+      '</div>';
+    }).join('');
+  }
+
+  function openBin() {
+    renderBin();
+    if (typeof binDlg.showModal === 'function') binDlg.showModal(); else binDlg.setAttribute('open', '');
+  }
+
+  $('#binRows').addEventListener('click', e => {
+    const b = e.target.closest('[data-bin-act]');
+    if (!b) return;
+    const id = b.closest('[data-bin]').dataset.bin;
+    const item = (cache.bin || []).find(x => x.id === id);
+    if (!item) return;
+    if (b.dataset.binAct === 'purge' && !b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again: gone for good'; return; }
+    cache.bin = cache.bin.filter(x => x.id !== id);
+    enqueue({ kind: b.dataset.binAct === 'restore' ? 'restore' : 'purge', id: id });
+    if (b.dataset.binAct === 'restore') toast('Restoring: ' + item.title, 'It is back after the next sync.');
+    save(KEYS.cache, cache);
+    renderBin();
+    render();
+  });
+  $('#binEmpty').addEventListener('click', () => {
+    const b = $('#binEmpty');
+    if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again: delete everything for good'; return; }
+    cache.bin = [];
+    enqueue({ kind: 'purge', id: '*' });
+    save(KEYS.cache, cache);
+    renderBin();
+    render();
+  });
+  $('#binClose').addEventListener('click', () => binDlg.close());
+
+  /* ---------------- Import a shooting plan ---------------- */
+
+  const importDlg = $('#importDlg');
+  let imp = null;                // { rows: [[...]], file, map: {line, conditions, location, description} }
+  const MAP_KEYS = ['line', 'conditions', 'location', 'description'];
+  const MAP_RULES = {
+    line: /^(line|lines|line ?(no|nr|number|#)|script ?line|#|no\.?|nr\.?|number|scene ?(no|nr|number|#)?|shot ?(no|nr|#)?|zeile)\b/i,
+    conditions: /(condition|weather|light|time of day|tod|day ?\/ ?night|int ?\/ ?ext|bedingung|wetter)/i,
+    location: /(location|place|set\b|where|ort|drehort|schauplatz)/i,
+    description: /(description|desc|action|what|content|summary|scene description|beschreibung|inhalt|notes?)/i,
+  };
+
+  function parseCsv(text) {
+    text = text.replace(/^﻿/, '');
+    const first = text.split(/\r?\n/)[0] || '';
+    const delim = [';', '\t', ','].map(d => [d, first.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+    const rows = [];
+    let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) {
+        if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+        else if (c === '"') q = false;
+        else cell += c;
+      } else if (c === '"' && cell === '') q = true;
+      else if (c === delim) { row.push(cell); cell = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(cell); rows.push(row); row = []; cell = '';
+      } else cell += c;
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+
+  /* A small .xlsx reader: the file is a zip of XML parts. Reads the first sheet. */
+  async function readXlsx(buf) {
+    const u8 = new Uint8Array(buf);
+    const dv = new DataView(buf);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 70000); i--) { if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
+    if (eocd < 0) throw new Error('This is not an .xlsx file. Save it from Excel as .xlsx or .csv.');
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const entries = {};
+    const dec = new TextDecoder();
+    for (let n = 0; n < count; n++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) break;
+      const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+      const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+      const off = dv.getUint32(p + 42, true);
+      entries[dec.decode(u8.subarray(p + 46, p + 46 + nlen))] = { method, csize, off };
+      p += 46 + nlen + xlen + clen;
+    }
+    const read = async name => {
+      const e = entries[name];
+      if (!e) return null;
+      const start = e.off + 30 + dv.getUint16(e.off + 26, true) + dv.getUint16(e.off + 28, true);
+      const data = u8.subarray(start, start + e.csize);
+      if (e.method === 0) return dec.decode(data);
+      if (e.method !== 8 || typeof DecompressionStream === 'undefined') throw new Error('This browser cannot open .xlsx files. Save the plan as .csv instead.');
+      const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return dec.decode(await new Response(stream).arrayBuffer());
+    };
+    const xml = s => new DOMParser().parseFromString(s, 'application/xml');
+    const tags = (node, name) => Array.from(node.getElementsByTagNameNS('*', name));
+    const text = node => tags(node, 't').map(t => t.textContent).join('');
+
+    const shared = [];
+    const ss = await read('xl/sharedStrings.xml');
+    if (ss) tags(xml(ss), 'si').forEach(si => shared.push(text(si)));
+
+    let sheetPath = '';
+    const wb = await read('xl/workbook.xml'), rels = await read('xl/_rels/workbook.xml.rels');
+    if (wb && rels) {
+      const first = tags(xml(wb), 'sheet')[0];
+      const rid = first && (first.getAttribute('r:id') || first.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id'));
+      const rel = tags(xml(rels), 'Relationship').find(r => r.getAttribute('Id') === rid);
+      if (rel) { const t = rel.getAttribute('Target').replace(/^\//, ''); sheetPath = t.indexOf('xl/') === 0 ? t : 'xl/' + t; }
+    }
+    if (!entries[sheetPath]) sheetPath = Object.keys(entries).filter(k => /^xl\/worksheets\/[^/]+\.xml$/.test(k)).sort()[0];
+    const sheet = sheetPath && await read(sheetPath);
+    if (!sheet) throw new Error('No sheet found in this file.');
+    const colNum = ref => { let n = 0; const m = String(ref).match(/^[A-Z]+/); (m ? m[0] : 'A').split('').forEach(ch => { n = n * 26 + ch.charCodeAt(0) - 64; }); return n - 1; };
+    const rows = [];
+    tags(xml(sheet), 'row').forEach(r => {
+      const row = [];
+      tags(r, 'c').forEach(c => {
+        const t = c.getAttribute('t');
+        const v = tags(c, 'v')[0];
+        let val = '';
+        if (t === 's') val = shared[Number(v && v.textContent)] || '';
+        else if (t === 'inlineStr') val = text(c);
+        else if (t === 'b') val = v && v.textContent === '1' ? 'TRUE' : 'FALSE';
+        else if (v) { val = v.textContent; if (/^-?\d+\.\d{6,}$/.test(val)) val = String(Number(Number(val).toPrecision(10))); }
+        row[colNum(c.getAttribute('r'))] = val;
+      });
+      for (let i = 0; i < row.length; i++) if (row[i] === undefined) row[i] = '';
+      rows.push(row);
+    });
+    return rows;
+  }
+
+  const colLetter = i => { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+
+  function autoMap(header) {
+    const map = {}, used = new Set();
+    MAP_KEYS.forEach(k => {
+      const i = header.findIndex((h, j) => !used.has(j) && MAP_RULES[k].test(String(h).trim()));
+      if (i !== -1) { map[k] = i; used.add(i); }
+    });
+    return map;
+  }
+
+  function impData() {
+    const hasHeader = $('#impHeader').checked;
+    const rows = imp.rows.filter(r => r.some(c => String(c).trim()));
+    const header = hasHeader ? rows[0] || [] : [];
+    const body = hasHeader ? rows.slice(1) : rows;
+    const m = {};
+    document.querySelectorAll('[data-map]').forEach(sel => { m[sel.dataset.map] = sel.value === '' ? -1 : Number(sel.value); });
+    const width = Math.max(0, ...rows.map(r => r.length));
+    const scenes = body.map((r, i) => {
+      const get = k => (m[k] >= 0 ? String(r[m[k]] || '').trim() : '');
+      const line = get('line') || String(i + 1);
+      const f = { line: line, conditions: get('conditions'), location: get('location'), description: get('description') };
+      const extra = [];
+      for (let j = 0; j < width; j++) {
+        if (MAP_KEYS.some(k => m[k] === j)) continue;
+        const v = String(r[j] || '').trim();
+        if (v) extra.push((header[j] ? String(header[j]).trim() : 'Column ' + colLetter(j)) + ': ' + v);
+      }
+      const title = ['Line ' + line, f.location, f.conditions].filter(Boolean).join(' · ');
+      const details = [f.description].concat(extra).filter(Boolean).join('\n');
+      return { title: title, details: details, meta: Object.assign({}, f, extra.length ? { extra: extra } : {}) };
+    });
+    return { scenes, header, width };
+  }
+
+  function fillImportControls() {
+    const rows = imp.rows.filter(r => r.some(c => String(c).trim()));
+    const hasHeader = $('#impHeader').checked;
+    const header = rows[0] || [];
+    const width = Math.max(0, ...rows.map(r => r.length));
+    const opts = '<option value="">Not in the file</option>' + Array.from({ length: width }, (_, j) =>
+      '<option value="' + j + '">' + colLetter(j) + (hasHeader && header[j] ? ': ' + esc(String(header[j]).slice(0, 30)) : '') + '</option>').join('');
+    const map = hasHeader ? autoMap(header) : {};
+    if (hasHeader && !Object.keys(map).length) { MAP_KEYS.forEach((k, i) => { if (i < width) map[k] = i; }); }
+    if (!hasHeader) MAP_KEYS.forEach((k, i) => { if (i < width) map[k] = i; });
+    document.querySelectorAll('[data-map]').forEach(sel => {
+      sel.innerHTML = opts;
+      sel.value = map[sel.dataset.map] === undefined ? '' : String(map[sel.dataset.map]);
+    });
+    fillRange();
+  }
+
+  function fillRange() {
+    const { scenes } = impData();
+    const opts = scenes.map((s, i) => '<option value="' + i + '">' + esc(s.meta.line) + '</option>').join('');
+    $('#impFrom').innerHTML = opts;
+    $('#impTo').innerHTML = opts;
+    $('#impFrom').value = '0';
+    $('#impTo').value = String(Math.max(0, scenes.length - 1));
+    renderImportPreview();
+  }
+
+  function impChunks() {
+    const { scenes } = impData();
+    let a = Number($('#impFrom').value) || 0, b = Number($('#impTo').value);
+    if (isNaN(b)) b = scenes.length - 1;
+    if (b < a) { const t = a; a = b; b = t; }
+    const pick = scenes.slice(a, b + 1);
+    const parts = Math.min(Number(radio('impSplit')) || 1, pick.length || 1);
+    const name = $('#impName').value.trim() || 'Shooting plan';
+    const size = Math.ceil(pick.length / parts);
+    const chunks = [];
+    for (let i = 0; i < parts; i++) {
+      const sc = pick.slice(i * size, (i + 1) * size);
+      if (!sc.length) continue;
+      const range = sc[0].meta.line === sc[sc.length - 1].meta.line ? 'Line ' + sc[0].meta.line : 'Lines ' + sc[0].meta.line + '–' + sc[sc.length - 1].meta.line;
+      const whole = a === 0 && b === scenes.length - 1 && parts === 1;
+      chunks.push({ title: whole ? name : name + ' · ' + range, scenes: sc });
+    }
+    return chunks;
+  }
+
+  function renderImportPreview() {
+    const chunks = impChunks();
+    const total = chunks.reduce((n, c) => n + c.scenes.length, 0);
+    const first = chunks[0] ? chunks[0].scenes.slice(0, 4) : [];
+    $('#impPreview').innerHTML = total
+      ? '<p><b>' + total + (total === 1 ? ' scene' : ' scenes') + ' in ' + chunks.length + (chunks.length === 1 ? ' task' : ' tasks') + ', in Long term</b></p>' +
+        '<ul class="mini">' + chunks.map(c => '<li>' + esc(c.title) + '<small>' + c.scenes.length + ' scenes</small></li>').join('') + '</ul>' +
+        '<p class="hint">First scenes:</p><ul class="mini scenes">' + first.map(s => '<li><b>' + esc(s.title) + '</b>' + (s.details ? '<span>' + esc(s.details.split('\n')[0]) + '</span>' : '') + '</li>').join('') + '</ul>'
+      : '<p class="hint">No rows found.</p>';
+    $('#impGo').disabled = !total;
+  }
+
+  function openImport() {
+    imp = null;
+    $('#impFile').value = '';
+    $('#impBody').hidden = true;
+    $('#impError').textContent = '';
+    $('#impGo').disabled = true;
+    setRadio('impSplit', '1');
+    setRadio('impArea', 'personal');
+    if (typeof importDlg.showModal === 'function') importDlg.showModal(); else importDlg.setAttribute('open', '');
+  }
+
+  $('#impFile').addEventListener('change', async () => {
+    const f = $('#impFile').files && $('#impFile').files[0];
+    $('#impError').textContent = '';
+    if (!f) return;
+    try {
+      let rows;
+      if (/\.xlsx$/i.test(f.name)) rows = await readXlsx(await f.arrayBuffer());
+      else if (/\.xls$/i.test(f.name)) throw new Error('Old .xls files cannot be read. In Excel, save it as .xlsx or .csv.');
+      else rows = parseCsv(await f.text());
+      rows = rows.filter(r => r.some(c => String(c).trim()));
+      if (!rows.length) throw new Error('The file has no rows.');
+      imp = { rows: rows, file: f.name };
+      $('#impName').value = f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const header = rows[0];
+      $('#impHeader').checked = Object.keys(autoMap(header)).length > 0 || header.every(c => isNaN(Number(c)) || !String(c).trim());
+      fillImportControls();
+      $('#impBody').hidden = false;
+    } catch (err) {
+      $('#impBody').hidden = true;
+      $('#impError').textContent = String(err && err.message || err);
+    }
+  });
+  $('#impHeader').addEventListener('change', fillImportControls);
+  importDlg.addEventListener('change', e => {
+    if (e.target.closest('[data-map]')) fillRange();
+    else if (e.target.closest('#impFrom, #impTo, input[name="impSplit"]')) renderImportPreview();
+  });
+  $('#impName').addEventListener('input', renderImportPreview);
+  $('#impCancel').addEventListener('click', () => importDlg.close());
+  $('#importForm').addEventListener('submit', e => {
+    e.preventDefault();
+    if (!imp) return;
+    const chunks = impChunks();
+    if (!chunks.length) return;
+    const job = { kind: 'import', qid: newId(), plan: { name: $('#impName').value.trim() || 'Shooting plan', file: imp.file,
+      area: radio('impArea') || 'personal', horizon: 'long', chunks: chunks } };
+    cache.tasks = cache.tasks.concat(importPlaceholders(job));
+    enqueue(job);
+    save(KEYS.cache, cache);
+    importDlg.close();
+    go('long');
+    if (!configured() || !navigator.onLine) toast('Import saved on this device', 'It is sent when you are online and connected.');
+  });
 
   /* ---------------- Settings ---------------- */
 
@@ -1363,12 +2136,49 @@
 
   /* ---------------- Events ---------------- */
 
-  document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
-    view = b.dataset.view;
+  let lastShort = 'today';
+  function go(v) {
+    view = v;
+    if (v === 'today' || v === 'week') lastShort = v;        // Done is a look back; coming back starts at Today or Week
     if (selecting) { selecting = null; selected.clear(); }
     render();
     window.scrollTo(0, 0);
+  }
+  document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+    go(b.dataset.view === 'today' ? (view === 'today' || view === 'week' || view === 'done' ? 'today' : lastShort) : b.dataset.view);
   }));
+
+  /* Long press on a task, plan, note or photo: start selecting with that item ticked. */
+  (() => {
+    let timer = null, startX = 0, startY = 0, target = null;
+    const cancel = () => { clearTimeout(timer); timer = null; target = null; };
+    $('#main').addEventListener('pointerdown', e => {
+      if (e.button && e.button !== 0) return;
+      const el = e.target.closest('.task[data-id], .plan[data-id], .note[data-note], .note[data-photo]');
+      if (!el || e.target.closest('input, textarea, select, a, .row-actions, .note-actions')) return;
+      const id = el.dataset.id || el.dataset.note || el.dataset.photo;
+      if (!id || /^local-/.test(id)) return;
+      target = el; startX = e.clientX; startY = e.clientY;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const kind = el.dataset.id ? 'tasks' : 'notes';
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 800);
+        if (navigator.vibrate) { try { navigator.vibrate(25); } catch (err) { /* not allowed */ } }
+        if (selecting === kind) { if (selected.has(id)) selected.delete(id); else selected.add(id); render(); }
+        else startSelecting(kind, id);
+        cancel();
+      }, 550);
+    });
+    $('#main').addEventListener('pointermove', e => {
+      if (timer && (Math.abs(e.clientX - startX) > 10 || Math.abs(e.clientY - startY) > 10)) cancel();
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(n => $('#main').addEventListener(n, () => { if (timer) cancel(); }));
+    window.addEventListener('scroll', () => { if (timer) cancel(); }, { passive: true });
+    $('#main').addEventListener('contextmenu', e => {
+      if (e.target.closest('.task, .plan, .note') && !e.target.closest('a, input, textarea')) e.preventDefault();
+    });
+  })();
 
   $('#recBtn').addEventListener('click', () => { if (recording()) finishRecording(); else openRecorder(); });
   $('#cancelRec').addEventListener('click', cancelRecording);
@@ -1386,8 +2196,22 @@
   });
 
   $('#main').addEventListener('click', e => {
+    if (suppressClick) { suppressClick = false; e.preventDefault(); return; }
     if (e.target.closest('[data-open-settings]')) { openSettings(); return; }
     if (e.target.closest('[data-add-task]')) { openEditor(null); return; }
+    const sub = e.target.closest('.subtab[data-view]');
+    if (sub) { go(sub.dataset.view); return; }
+    if (e.target.closest('[data-open-bin]')) { openBin(); return; }
+    if (e.target.closest('[data-log-done]')) { openLogDone(); return; }
+    if (e.target.closest('[data-add-long]')) { openEditor(null, { horizon: 'long' }); return; }
+    if (e.target.closest('[data-import]')) { openImport(); return; }
+    const wk = e.target.closest('[data-week]');
+    if (wk && !wk.disabled) { reviewWeek = Math.min(0, reviewWeek + Number(wk.dataset.week)); render(); return; }
+    if (e.target.closest('[data-save-summary]')) {
+      enqueue({ kind: 'weekly_summary', week: weekStart(reviewWeek) });
+      if (!configured() || !navigator.onLine) toast('Summary queued', 'It is saved to Drive when you are online.');
+      return;
+    }
 
     const fbtn = e.target.closest('[data-fact]');
     if (fbtn) {
@@ -1448,27 +2272,58 @@
 
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
-    const id = btn.closest('.task').dataset.id;
+    const id = btn.closest('[data-id]').dataset.id;
     const task = cache.tasks.find(t => t.id === id);
     const act = btn.dataset.act;
-    if (task && task._local) return;
+    if (!task || task._local) return;
     if (act === 'select') {
       if (selected.has(id)) selected.delete(id); else selected.add(id);
       render();
       return;
     }
     if (act === 'toggle') { if (expanded.has(id)) expanded.delete(id); else expanded.add(id); render(); }
+    else if (act === 'toggle-plan') { if (expandedPlans.has(id)) expandedPlans.delete(id); else expandedPlans.add(id); render(); }
     else if (act === 'edit') openEditor(task);
     else if (act === 'done') setTaskStatus(id, 'done');
     else if (act === 'reopen') setTaskStatus(id, 'open');
-    else if (act === 'delete') {
-      if (btn.dataset.confirm) { expanded.delete(id); setTaskStatus(id, 'cancelled'); }
-      else { btn.dataset.confirm = '1'; btn.textContent = 'Tap again to delete'; }
+    else if (act === 'split') openSplit(task, false);
+    else if (act === 'add-parts') openSplit(task, true);
+    else if (act === 'to-long') moveHorizon([id], 'long');
+    else if (act === 'to-short') {
+      if (hasKids(task)) moveHorizon([id], 'short');
+      else openEditor(task, { moveShort: true });
+    } else if (act === 'delete') {
+      if (btn.dataset.confirm) {
+        expanded.delete(id);
+        binTask(id);
+        save(KEYS.cache, cache);
+        render();
+        toast('Moved to the bin: ' + task.title, binText() + (task.block_start ? ' Its calendar block is removed.' : ''));
+      } else { btn.dataset.confirm = '1'; btn.textContent = 'Tap again to delete'; }
     }
   });
 
+  /* Short term <-> long term without a dialog (to long term, or a whole plan to short term). */
+  function moveHorizon(ids, h) {
+    let n = 0;
+    ids.forEach(id => {
+      const t = cache.tasks.find(x => x.id === id);
+      if (!t || t._local || hz(t) === h) return;
+      const fields = { horizon: h };
+      if (h === 'short' && !hasKids(t)) fields.when = 'none';
+      patchTask(t, fields);
+      enqueue({ kind: 'update', id: id, fields: fields });
+      n++;
+    });
+    save(KEYS.cache, cache);
+    render();
+    if (n) toast((n === 1 ? 'Moved' : n + ' moved') + ' to ' + (h === 'long' ? 'long term' : 'short term'),
+      h === 'long' ? 'Calendar blocks are removed. Find it under Long term.' : 'In Short term, Anytime. Give it a time when you are ready.');
+  }
+
   // editor
-  document.querySelectorAll('input[name="edWhen"]').forEach(r => r.addEventListener('change', showWhenFields));
+  document.querySelectorAll('input[name="edWhen"], input[name="edHorizon"]').forEach(r => r.addEventListener('change', showWhenFields));
+  $('#edParts').addEventListener('change', showWhenFields);
   let lastStart = '';
   $('#edStart').addEventListener('focus', () => { lastStart = $('#edStart').value; });
   $('#edStart').addEventListener('change', () => {           // moving the start keeps the length
@@ -1495,6 +2350,9 @@
     if (act === 'done') {
       Array.from(selected).forEach(id => setTaskStatus(id, 'done'));
       toast(selected.size === 1 ? 'Marked done' : selected.size + ' tasks marked done', '');
+      stopSelecting();
+    } else if (act === 'horizon') {
+      moveHorizon(Array.from(selected), view === 'long' ? 'short' : 'long');
       stopSelecting();
     } else if (act === 'delete') {
       if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Delete ' + selected.size + '? Tap again'; return; }
@@ -1535,12 +2393,10 @@
     const b = $('#noteDelete');
     if (!editingNote) return;
     if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again to delete'; return; }
-    cache.notes = cache.notes.filter(n => n.id !== editingNote.id);
-    enqueue({ kind: 'note_delete', id: editingNote.id });
-    recountCategories();
+    binItem('note', editingNote.id);
     save(KEYS.cache, cache);
     noteDlg.close();
-    toast('Note deleted', 'The file goes to the Drive bin.');
+    toast('Moved to the bin: ' + editingNote.title, binText());
     render();
   });
 
@@ -1559,6 +2415,13 @@
     save(KEYS.cache, cache);
     queue = queue.filter(j => j.kind !== 'reminders');
     enqueue({ kind: 'reminders', profiles: p });
+    const old = cache.weekly || { on: true, day: 0, time: '18:00' };
+    const w = { on: $('#wkOn').checked, day: Number($('#wkDay').value), time: $('#wkTime').value || '18:00' };
+    if (w.on !== (old.on !== false) || w.day !== Number(old.day) || w.time !== old.time) {
+      cache.weekly = w;
+      queue = queue.filter(j => j.kind !== 'weekly_set');
+      enqueue({ kind: 'weekly_set', weekly: w });
+    }
     remDlg.close();
     toast('Reminder setup saved', 'Upcoming blocks get the new alerts once it syncs.');
   });
@@ -1622,11 +2485,12 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finishRecording(); }
       return;
     }
-    const anyDialog = dlg.open || ed.open || photoDlg.open || noteDlg.open || catDlg.open || moveDlg.open || remDlg.open;
+    const anyDialog = Array.from(document.querySelectorAll('dialog')).some(d => d.open);
     if (selecting && e.key === 'Escape' && !anyDialog) { stopSelecting(); return; }
     if (typing || anyDialog || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'r' || e.key === 'R') { e.preventDefault(); openRecorder(); }
     else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openEditor(null); }
+    else if (e.key === 'i' || e.key === 'I') { e.preventDefault(); openImport(); }
   });
 
   window.addEventListener('online', () => flush());
@@ -1648,5 +2512,5 @@
   if (new URLSearchParams(location.search).get('record') === '1') openRecorder();
 
   // Exposed for testing only.
-  window.__va = { state: () => ({ settings, cache, queue, failed, outbox }), render, flush };
+  window.__va = { state: () => ({ settings, cache, queue, failed, outbox }), render, flush, readXlsx, parseCsv };
 })();

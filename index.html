@@ -33,6 +33,8 @@
   <main id="main">
     <section id="view-today" class="view" aria-label="Today"></section>
     <section id="view-week" class="view" aria-label="Week" hidden></section>
+    <section id="view-done" class="view" aria-label="Done" hidden></section>
+    <section id="view-long" class="view" aria-label="Long term" hidden></section>
     <section id="view-notes" class="view" aria-label="Notes" hidden>
       <label class="search">
         <span class="visually-hidden">Search notes</span>
@@ -44,6 +46,7 @@
         <span>
           <button class="text-btn" type="button" data-select-mode="notes">Select</button>
           <button class="text-btn" type="button" data-manage-cats>Categories</button>
+          <button class="text-btn" type="button" data-open-bin>Bin</button>
         </span>
       </div>
       <div id="notesList"></div>
@@ -54,11 +57,11 @@
   <nav class="tabs" aria-label="Views">
     <button class="tab" data-view="today" aria-current="page" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg>
-      Today
+      Short term
     </button>
-    <button class="tab" data-view="week" type="button">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>
-      Week
+    <button class="tab" data-view="long" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18M5 20l5-9 3 5 2-3 4 7"/><path d="M10 11V4l5 2-5 2"/></svg>
+      Long term
     </button>
     <div class="rec-slot">
       <button id="recBtn" class="rec" type="button" aria-label="Record">
@@ -147,7 +150,21 @@
         <label><input type="radio" name="edArea" value="work"><span>Work</span></label>
         <label><input type="radio" name="edArea" value="personal"><span>Personal</span></label>
       </fieldset>
-      <fieldset class="seg">
+      <fieldset class="seg" id="edHorizonSet">
+        <legend>Plan</legend>
+        <label><input type="radio" name="edHorizon" value="short"><span>Short term</span></label>
+        <label><input type="radio" name="edHorizon" value="long"><span>Long term</span></label>
+      </fieldset>
+      <label id="edPartsRow">Split into parts
+        <select id="edParts">
+          <option value="0">No parts</option>
+          <option value="2">2 parts</option><option value="3">3 parts</option><option value="4">4 parts</option>
+          <option value="5">5 parts</option><option value="6">6 parts</option><option value="7">7 parts</option>
+          <option value="8">8 parts</option><option value="9">9 parts</option><option value="10">10 parts</option>
+        </select>
+      </label>
+      <p id="edPlanInfo" class="hint" hidden></p>
+      <fieldset class="seg" id="edWhenSet">
         <legend>Time block</legend>
         <label><input type="radio" name="edWhen" value="time"><span>Set a time</span></label>
         <label><input type="radio" name="edWhen" value="auto"><span>Find a slot</span></label>
@@ -167,7 +184,7 @@
         </label>
         <p class="hint">Goes into the first free gap in your calendar before the deadline.</p>
       </div>
-      <fieldset class="seg">
+      <fieldset class="seg" id="edLevelSet">
         <legend>Reminders</legend>
         <label><input type="radio" name="edLevel" value="quiet"><span>Quiet</span></label>
         <label><input type="radio" name="edLevel" value="normal"><span>Normal</span></label>
@@ -274,9 +291,128 @@
       <h2>Reminder setup</h2>
       <p class="hint">Every task has a level. Pick one when you edit a task, or just say it: "big meeting", "important", "no reminder".</p>
       <div id="remLevels"></div>
+      <fieldset class="rem-level" id="weeklySet">
+        <legend>Weekly review</legend>
+        <div class="rem-row">
+          <label class="check-label"><input id="wkOn" type="checkbox"> Remind me</label>
+        </div>
+        <div class="rem-row">
+          <label>Day <select id="wkDay">
+            <option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option>
+            <option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option>
+          </select></label>
+          <label>at <input id="wkTime" type="time" value="18:00"></label>
+        </div>
+        <p class="hint">A repeating "Weekly review" event in your Voice Assistant calendar. A summary note is saved in Drive under Notes/Weekly reviews after that time.</p>
+      </fieldset>
       <div class="form-actions">
         <button id="remCancel" type="button" class="secondary">Cancel</button>
         <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Split a task into parts, or add more parts -->
+  <dialog id="splitDlg" class="settings">
+    <form id="splitForm" novalidate>
+      <h2 id="splitHeading">Split into parts</h2>
+      <p id="splitInfo" class="hint"></p>
+      <div class="stepper" role="group" aria-label="Number of parts">
+        <button id="splitMinus" type="button" class="step-btn" aria-label="One part fewer">−</button>
+        <output id="splitCount" aria-live="polite">4</output>
+        <button id="splitPlus" type="button" class="step-btn" aria-label="One part more">+</button>
+        <span id="splitUnit">parts</span>
+      </div>
+      <div id="splitNames" class="split-names"></div>
+      <p class="hint">Names are optional. You can rename, add or remove parts later.</p>
+      <div class="form-actions">
+        <button id="splitCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary" id="splitSave">Split</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Log something already done -->
+  <dialog id="logDlg" class="settings">
+    <form id="logForm" novalidate>
+      <h2>Log a done task</h2>
+      <p class="hint">For things you finished, planned or not. If it matches an open task, that task is ticked off instead.</p>
+      <label>What did you finish?
+        <input id="logTitle" type="text" maxlength="300" autocomplete="off" placeholder="e.g. Fixed the shelf">
+      </label>
+      <label>Notes (optional)
+        <textarea id="logDetails" rows="2" maxlength="2000"></textarea>
+      </label>
+      <fieldset class="seg">
+        <legend>Area</legend>
+        <label><input type="radio" name="logArea" value="work"><span>Work</span></label>
+        <label><input type="radio" name="logArea" value="personal"><span>Personal</span></label>
+      </fieldset>
+      <div class="row3 row2">
+        <label>Day <input id="logDate" type="date"></label>
+        <label>Time <input id="logTime" type="time" step="300"></label>
+      </div>
+      <p id="logError" class="test-result bad" role="alert"></p>
+      <div class="form-actions">
+        <button id="logCancel" type="button" class="secondary">Cancel</button>
+        <button type="submit" class="primary">Log it</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Bin: deleted things wait 3 days -->
+  <dialog id="binDlg" class="settings">
+    <div class="cat-manager">
+      <h2>Bin</h2>
+      <p id="binInfo" class="hint"></p>
+      <div id="binRows"></div>
+      <div class="form-actions"><button id="binEmpty" type="button" class="secondary danger-text">Empty bin</button></div>
+      <button id="binClose" type="button" class="text-btn close">Close</button>
+    </div>
+  </dialog>
+
+  <!-- Import a shooting plan (or any list) as long-term tasks -->
+  <dialog id="importDlg" class="settings import-dlg">
+    <form id="importForm" novalidate>
+      <h2>Import a shooting plan</h2>
+      <p class="hint">An Excel (.xlsx) or CSV file with one scene per row: line number, conditions, location, description. Other columns are kept in the scene notes.</p>
+      <label>File
+        <input id="impFile" type="file" accept=".xlsx,.csv,.tsv,.txt,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      </label>
+      <p id="impError" class="test-result bad" role="alert"></p>
+      <div id="impBody" hidden>
+        <fieldset class="map-set">
+          <legend>Columns</legend>
+          <div class="map-grid">
+            <label>Line number <select data-map="line"></select></label>
+            <label>Conditions <select data-map="conditions"></select></label>
+            <label>Location <select data-map="location"></select></label>
+            <label>Description <select data-map="description"></select></label>
+          </div>
+          <label class="check-label"><input id="impHeader" type="checkbox" checked> First row is a header</label>
+        </fieldset>
+        <label>Plan name <input id="impName" type="text" maxlength="120" autocomplete="off"></label>
+        <div class="row3 row2">
+          <label>From line <select id="impFrom"></select></label>
+          <label>To line <select id="impTo"></select></label>
+        </div>
+        <fieldset class="seg">
+          <legend>Split into</legend>
+          <label><input type="radio" name="impSplit" value="1"><span>1 task</span></label>
+          <label><input type="radio" name="impSplit" value="2"><span>2 (halves)</span></label>
+          <label><input type="radio" name="impSplit" value="3"><span>3 (thirds)</span></label>
+          <label><input type="radio" name="impSplit" value="4"><span>4 (quarters)</span></label>
+        </fieldset>
+        <fieldset class="seg">
+          <legend>Area</legend>
+          <label><input type="radio" name="impArea" value="work"><span>Work</span></label>
+          <label><input type="radio" name="impArea" value="personal"><span>Personal</span></label>
+        </fieldset>
+        <div id="impPreview" class="imp-preview"></div>
+      </div>
+      <div class="form-actions">
+        <button id="impCancel" type="button" class="secondary">Cancel</button>
+        <button id="impGo" type="submit" class="primary" disabled>Import</button>
       </div>
     </form>
   </dialog>
