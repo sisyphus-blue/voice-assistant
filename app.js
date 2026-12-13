@@ -14,7 +14,7 @@
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } };
 
   let settings = Object.assign({ url: '', token: '', lang: 'en-GB', voice: 'whisper' }, load(KEYS.settings, {}));
-  let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], bin: [], binDays: 3,
+  let cache = Object.assign({ tasks: [], notes: [], categories: [], photos: [], pending: [], bin: [], binDays: 3, resources: [],
                               weekly: { on: true, day: 0, time: '18:00' }, workerSeen: '', aiMode: '', syncedAt: '' }, load(KEYS.cache, {}));
   let noteFilter = 'all';                 // 'all', '' (no category) or a category name
   let selecting = null;                   // null, 'tasks' or 'notes': choosing several items at once
@@ -24,6 +24,8 @@
   let outbox = [];                         // photos and voice recordings, kept in IndexedDB
   let view = 'today';                      // today, week, done (short term), long, notes, review
   let reviewWeek = 0;                      // 0 = this week, -1 = last week ...
+  let detailId = null;                     // the task open in the detail view (a film's line-range task)
+  let prevView = 'long';
   const expandedPlans = new Set();
   let suppressClick = false;               // a long press already selected the item
   let flushing = false;
@@ -180,6 +182,9 @@
     if (job.kind === 'import') return api('import_plan', Object.assign({ clientId: job.qid }, job.plan));
     if (job.kind === 'weekly_set') return api('weekly_set', job.weekly);
     if (job.kind === 'weekly_summary') return api('weekly_summary', { week: job.week });
+    if (job.kind === 'res_add') return api('resource', { op: 'add', clientId: job.qid, task_id: job.task_id, name: job.name, note: job.note });
+    if (job.kind === 'res_update') return api('resource', { op: 'update', id: job.id, fields: job.fields });
+    if (job.kind === 'res_delete') return api('resource', { op: 'delete', id: job.id });
     return Promise.reject(new Error('Unknown job'));
   }
 
@@ -198,7 +203,7 @@
     if (job.kind === 'split' && r.message) toast(r.title, r.message, true);
     if (job.kind === 'restore' && !r.missing) toast('Restored: ' + r.title, r.parts ? 'With its ' + r.parts + ' parts.' : '');
     if (job.kind === 'log_done' && r.kind === 'completed') toast('Ticked off: ' + r.title, 'It was already on your list.');
-    if (job.kind === 'import' && !r.duplicate) toast('Imported: ' + r.title, r.scenes + ' scenes in ' + r.plans + (r.plans === 1 ? ' task' : ' tasks') + ', in Long term.');
+    if (job.kind === 'import' && !r.duplicate) toast('Imported into ' + r.title, r.scenes + ' scenes in ' + r.plans + (r.plans === 1 ? ' task' : ' tasks') + ', in Long term.');
     if (job.kind === 'weekly_summary') toast('Weekly summary saved', r.title + ', in Drive under Notes/Weekly reviews.');
   }
 
@@ -274,7 +279,7 @@
       const data = await api('sync');
       cache = { tasks: data.tasks || [], notes: data.notes || [], categories: data.categories || [], photos: data.photos || [], pending: data.pending || [],
                 reminderProfiles: data.reminderProfiles || cache.reminderProfiles || null,
-                bin: data.bin || [], binDays: data.binDays || 3, weekly: data.weekly || cache.weekly,
+                bin: data.bin || [], binDays: data.binDays || 3, weekly: data.weekly || cache.weekly, resources: data.resources || [],
                 workerSeen: data.workerSeen || '', aiMode: data.aiMode || '', syncedAt: stamp(new Date()) };
       applyPending();
       save(KEYS.cache, cache);
@@ -340,9 +345,21 @@
       importance: parent.importance || 'normal', horizon: hz(parent), parent_id: parent.id, part_no: String(start + i + 1), meta: '', _local: true }));
   }
 
+  /* Everything below a task: its parts, or a film's tasks and their scenes. */
+  function descendants(id) {
+    const out = [];
+    let level = [id];
+    for (let d = 0; d < 4 && level.length; d++) {
+      const next = cache.tasks.filter(t => level.indexOf(t.parent_id) !== -1 && t.status !== 'binned');
+      out.push(...next);
+      level = next.map(t => t.id);
+    }
+    return out;
+  }
+
   function removeTaskLocally(id) {
     const ids = new Set([id]);
-    cache.tasks.forEach(k => { if (k.parent_id === id) ids.add(k.id); });
+    descendants(id).forEach(k => ids.add(k.id));
     const t = cache.tasks.find(x => x.id === id);
     cache.tasks = cache.tasks.filter(x => !ids.has(x.id));
     if (t && t.parent_id) updateParentLocally(t.parent_id);
@@ -356,6 +373,8 @@
     const all = kids.every(k => k.status === 'done');
     if (all && p.status === 'open') { p.status = 'done'; p.completed_at = stamp(new Date()); }
     else if (!all && p.status === 'done') { p.status = 'open'; p.completed_at = ''; }
+    else return;
+    if (p.parent_id) updateParentLocally(p.parent_id);
   }
 
   function binLocally(kind, id, title, parts) {
@@ -368,10 +387,17 @@
 
   function importPlaceholders(job) {
     const out = [];
+    const base = { created: stamp(new Date()), details: '', area: job.plan.area || 'personal', status: 'open', due_date: '', block_start: '',
+      block_end: '', completed_at: '', importance: 'normal', horizon: 'long', parent_id: '', part_no: '', meta: '', _local: true };
+    let project = job.plan.projectId ? cache.tasks.find(t => t.id === job.plan.projectId) : null;
+    if (!project) {
+      project = Object.assign({}, base, { id: 'local-' + job.qid + '-f', title: job.plan.name, meta: JSON.stringify({ kind: 'film' }) });
+      out.push(project);
+    }
+    const start = kidsOf(project.id).length;
     (job.plan.chunks || []).forEach((c, i) => {
-      const p = { id: 'local-' + job.qid + '-p' + i, created: stamp(new Date()), title: c.title, details: '', area: job.plan.area || 'personal',
-        status: 'open', due_date: '', block_start: '', block_end: '', completed_at: '', importance: 'normal', horizon: 'long',
-        parent_id: '', part_no: '', meta: '', _local: true };
+      const p = Object.assign({}, base, { id: 'local-' + job.qid + '-p' + i, title: c.title, horizon: hz(project), parent_id: project.id,
+        part_no: String(start + i + 1), meta: JSON.stringify({ kind: 'shoot' }) });
       out.push(p);
       c.scenes.forEach((sc, j) => out.push(Object.assign(localParts(p, [sc.title], j, job.qid + '-p' + i)[0], { details: sc.details, meta: JSON.stringify(sc.meta || {}) })));
     });
@@ -403,7 +429,7 @@
         cache.photos = (cache.photos || []).filter(p => p.id !== j.id);
       } else if (j.kind === 'bin') {
         let title = '', parts = 0;
-        if (j.item === 'task') { parts = kidsOf(j.id).length; const t = removeTaskLocally(j.id); title = t ? t.title : j.title; }
+        if (j.item === 'task') { parts = descendants(j.id).length; const t = removeTaskLocally(j.id); title = t ? t.title : j.title; }
         else if (j.item === 'note') { const n = cache.notes.find(x => x.id === j.id); title = n ? n.title : j.title; cache.notes = cache.notes.filter(x => x.id !== j.id); }
         else { const ph = (cache.photos || []).find(x => x.id === j.id); title = ph ? ph.caption || 'Photo' : j.title; cache.photos = (cache.photos || []).filter(x => x.id !== j.id); }
         binLocally(j.item, j.id, title || j.title || 'Item', parts);
@@ -423,6 +449,13 @@
         cache.tasks = cache.tasks.concat(importPlaceholders(j));
       } else if (j.kind === 'weekly_set') {
         cache.weekly = j.weekly;
+      } else if (j.kind === 'res_add' && !cache.resources.some(r => r.id === 'local-' + j.qid)) {
+        cache.resources.push({ id: 'local-' + j.qid, task_id: j.task_id, name: j.name, note: j.note || '', status: 'needed', _local: true });
+      } else if (j.kind === 'res_update') {
+        const r = cache.resources.find(x => x.id === j.id);
+        if (r) Object.assign(r, j.fields);
+      } else if (j.kind === 'res_delete') {
+        cache.resources = cache.resources.filter(x => x.id !== j.id);
       }
       if (j.kind === 'add' && Number(j.fields.parts) >= 2) {
         const t = cache.tasks.find(x => x.id === 'local-' + j.qid);
@@ -513,7 +546,7 @@
     t.status = status;
     t.completed_at = status === 'done' ? stamp(new Date()) : '';
     if (t.parent_id) updateParentLocally(t.parent_id);
-    else if (status === 'done') kidsOf(t.id).forEach(k => { if (k.status === 'open') { k.status = 'done'; k.completed_at = t.completed_at; } });
+    if (status === 'done') descendants(t.id).forEach(k => { if (k.status === 'open') { k.status = 'done'; k.completed_at = t.completed_at; } });
     save(KEYS.cache, cache);
     render();
     queue = queue.filter(j => !(j.kind === 'status' && j.id === id));
@@ -525,7 +558,7 @@
     const t = cache.tasks.find(x => x.id === id);
     if (!t || t._local) return null;
     const job = { kind: 'bin', item: 'task', id: id, title: t.title };
-    binLocally('task', id, t.title, kidsOf(id).length);
+    binLocally('task', id, t.title, descendants(id).length);
     removeTaskLocally(id);
     queue = queue.filter(j => !(j.kind === 'status' && j.id === id));
     enqueue(job);
@@ -591,6 +624,8 @@
       else if (r.kind === 'split') toast('Split: ' + r.title, r.parts + ' parts.' + extra);
       else if (r.kind === 'logged') toast('Logged as done: ' + r.title, 'In Short term, Done.');
       else if (r.kind === 'binned') toast('Moved to the bin: ' + r.title, binText());
+      else if (r.kind === 'resource') toast('Resource added: ' + r.name, r.task ? 'For ' + r.task + '.' : '');
+      else if (r.kind === 'resource_got') toast('Got it: ' + r.name, '');
       else if (r.kind === 'note') toast('Note saved: ' + r.title, (r.category ? 'In ' + r.category + '. ' : '') + (r.tags || []).map(x => '#' + x).join(' '));
       else if (r.kind === 'category') toast('Category: ' + r.title, r.message || '');
       else if (r.kind === 'completed') toast('Marked done: ' + r.title, '');
@@ -632,6 +667,60 @@
     return out;
   }
 
+  /* Resources: a plain checklist of what a task needs. Shown only when the task has some. */
+  const resOf = id => (cache.resources || []).filter(r => r.task_id === id);
+  const neededOf = id => resOf(id).filter(r => r.status !== 'got').length;
+  const isShoot = t => metaOf(t).kind === 'shoot';
+  const isScene = t => Boolean(metaOf(t).line);
+  const neededText = n => '<span class="needs">' + n + (n === 1 ? ' thing needed' : ' things needed') + '</span>';
+
+  function resBlock(t, withAdd) {
+    const list = resOf(t.id);
+    if (!list.length && !withAdd) return '';
+    const add = withAdd && !t._local && !selecting ? '<button class="add-res" type="button" data-add-res="' + esc(t.id) + '">+ Add resource</button>' : '';
+    if (!list.length) return add;
+    return '<div class="res-list" aria-label="Resources">' + (withAdd === 'titled' ? '<p class="res-head">Resources</p>' : '') +
+      list.map(r => {
+        const got = r.status === 'got';
+        return '<div class="res' + (got ? ' got' : '') + '" data-res="' + esc(r.id) + '">' +
+          '<button class="res-check" type="button" data-res-act="toggle" aria-pressed="' + got + '" aria-label="' + (got ? 'Mark as needed: ' : 'Got it: ') + esc(r.name) + '"' + (r._local ? ' disabled' : '') + '><span></span></button>' +
+          '<button class="res-text" type="button" data-res-act="edit"' + (r._local ? ' disabled' : '') + '><span>' + esc(r.name) + '</span>' +
+            (r.note ? '<small>' + esc(r.note) + '</small>' : '') + '</button></div>';
+      }).join('') + add + '</div>';
+  }
+
+  /* A scene from a shooting plan: line, conditions, location, description, and its resources. */
+  function sceneRow(t) {
+    const m = metaOf(t);
+    const done = t.status === 'done';
+    const sel = selecting === 'tasks' && !t._local;
+    const isOpen = expanded.has(t.id) && !t._local && !selecting;
+    const extra = Array.isArray(m.extra) ? m.extra : [];
+    let actions = '';
+    if (isOpen) {
+      actions = '<div class="row-actions">' +
+        '<button class="pill" type="button" data-act="edit">Edit</button>' +
+        (done ? '' : hz(t) === 'long' ? '<button class="pill" type="button" data-act="to-short">Move to short term</button>'
+          : '<button class="pill" type="button" data-act="to-long">Move to long term</button>') +
+        '<button class="pill danger" type="button" data-act="delete">Remove scene</button></div>';
+    }
+    const moved = parentOf(t) && hz(t) !== hz(parentOf(t)) && !done;
+    return '<div class="task scene ' + esc(t.area) + (done ? ' done' : '') + (sel && selected.has(t.id) ? ' selected' : '') + '" data-id="' + esc(t.id) + '">' +
+      (t._local ? '<span class="check" aria-hidden="true"></span>'
+        : sel ? '<button class="sel" type="button" data-act="select" aria-pressed="' + selected.has(t.id) + '" aria-label="Select line ' + esc(m.line) + '"><span></span></button>'
+        : '<button class="check" type="button" data-act="' + (done ? 'reopen' : 'done') + '" aria-label="' + (done ? 'Not shot yet: ' : 'Shot: ') + 'line ' + esc(m.line) + '"><span></span></button>') +
+      '<div class="scene-body">' +
+        '<button class="title" type="button" data-act="' + (sel ? 'select' : 'toggle') + '" aria-expanded="' + isOpen + '">Line ' + esc(m.line) + '</button>' +
+        (m.conditions ? '<p class="kv"><span>Conditions</span> ' + esc(m.conditions) + '</p>' : '') +
+        (m.location ? '<p class="kv"><span>Location</span> ' + esc(m.location) + '</p>' : '') +
+        (m.description ? '<p class="desc">' + esc(m.description) + '</p>' : '') +
+        (extra.length ? '<p class="kv extra">' + extra.map(esc).join('<br>') + '</p>' : '') +
+        (t.block_start ? '<p class="kv"><span>Time</span> ' + esc(relDay(t.block_start)) + ' ' + esc(hm(t.block_start)) + '</p>' : '') +
+        (moved ? '<p class="kv"><span class="hz">In ' + (hz(t) === 'short' ? 'short' : 'long') + ' term</span></p>' : '') +
+        resBlock(t, true) + actions +
+      '</div></div>';
+  }
+
   function partLabel(t) {
     const p = parentOf(t);
     return p ? 'Part ' + esc(t.part_no || '') + ' of ' + esc(p.title) : '';
@@ -639,16 +728,25 @@
 
   function taskRow(t, opts) {
     opts = opts || {};
+    if (opts.inPlan && isScene(t)) return sceneRow(t);
     const done = t.status === 'done';
     const isPart = Boolean(t.parent_id);
+    const group = hasKids(t);            // a film's line-range task: opens its own page
     const time = t._finding ? '<small>finding a slot</small>'
       : t.block_start ? esc(hm(t.block_start)) + '<small>' + esc(opts.inPlan ? relDay(t.block_start) : hm(t.block_end)) + '</small>'
+      : group ? '<small>' + (done ? 'done' : 'no date') + '</small>'
       : opts.inPlan ? '<small>Part</small>' + esc(t.part_no || '')
       : done && opts.doneList ? esc(hm(t.completed_at)) + '<small>done</small>'
       : '<small>' + (t.due_date ? 'due' : 'no time') + '</small>';
     const meta = [];
     if (t._local) meta.push('Saving');
-    if (isPart && !opts.inPlan) meta.push(partLabel(t));
+    if (group) {
+      const k = kidsOf(t.id), kd = k.filter(x => x.status === 'done').length;
+      if (!opts.inPlan && parentOf(t)) meta.push(esc(parentOf(t).title));
+      meta.push(kd ? kd + ' of ' + k.length + (isShoot(t) ? ' scenes shot' : ' done') : k.length + (isShoot(t) ? (k.length === 1 ? ' scene' : ' scenes') : ' parts'));
+    } else if (isPart && !opts.inPlan) meta.push(partLabel(t));
+    const need = done ? 0 : neededOf(t.id);
+    if (need) meta.push(neededText(need));
     const plan = opts.inPlan ? parentOf(t) : null;
     if (plan && !done && hz(t) !== hz(plan)) meta.push('<span class="hz">' + (hz(t) === 'short' ? 'In short term' : 'In long term') + '</span>');
     if (t.logged) meta.push('<span class="tag-unplanned">Unplanned</span>');
@@ -662,7 +760,7 @@
     if (!done && (t.importance === 'important' || t.importance === 'event')) meta.unshift('<span class="lvl lvl-' + t.importance + '">' + levelName(t.importance) + '</span>');
     if (!done && t.importance === 'quiet' && t.block_start) meta.push('no alerts');
     const scene = metaOf(t).line ? (metaOf(t).description || '') : '';
-    const isOpen = expanded.has(t.id) && !t._local && !selecting;
+    const isOpen = expanded.has(t.id) && !t._local && !selecting && !group;
     const sel = selecting === 'tasks' && !t._local;
     let actions = '';
     if (isOpen) {
@@ -675,6 +773,7 @@
       acts.push('<button class="pill danger" type="button" data-act="delete">' + (isPart ? 'Remove part' : 'Delete task') + '</button>');
       actions = '<div class="more">' +
         (t.details ? '<p>' + esc(t.details) + '</p>' : '') +
+        resBlock(t, true) +
         '<p class="meta">' + (t.area === 'work' ? 'Work' : 'Personal') + ', ' + (hz(t) === 'long' ? 'long term' : 'short term') +
           ', added ' + esc(relDayLower(t.created)) + ' ' + esc(hm(t.created)) + '</p>' +
         '<div class="row-actions">' + acts.join('') + '</div></div>';
@@ -682,7 +781,8 @@
     return '<div class="task ' + esc(t.area) + (done ? ' done' : '') + (isPart ? ' part' : '') + (sel && selected.has(t.id) ? ' selected' : '') + '" data-id="' + esc(t.id) + '">' +
       '<div class="time">' + time + '</div>' +
       '<div class="body">' +
-        '<button class="title" type="button" data-act="' + (sel ? 'select' : 'toggle') + '" aria-expanded="' + isOpen + '">' + esc(t.title) + '</button>' +
+        '<button class="title' + (group ? ' opens' : '') + '" type="button" data-act="' + (sel ? 'select' : group ? 'open' : 'toggle') + '"' +
+          (group ? '' : ' aria-expanded="' + isOpen + '"') + '>' + esc(t.title) + '</button>' +
         (scene && !isOpen ? '<p class="scene">' + esc(scene) + '</p>' : '') +
         (meta.length ? '<p class="meta">' + meta.join(', ') + '</p>' : '') +
         actions +
@@ -705,8 +805,11 @@
     const sel = selecting === 'tasks' && !p._local;
     const scheduled = kids.filter(k => k.status === 'open' && k.block_start).sort(byTime)[0];
     const away = kids.filter(k => k.status === 'open' && hz(k) !== hz(p)).length;
-    const meta = [nDone + ' of ' + kids.length + ' done'];
+    const nested = kids.some(k => hasKids(k));
+    const meta = [nDone + ' of ' + kids.length + (nested ? ' tasks done' : ' done')];
     if (p._local) meta.unshift('Saving');
+    const need = done ? 0 : neededOf(p.id);
+    if (need) meta.push(neededText(need));
     if (p.due_date) meta.push('<span class="' + (isLate(p) ? 'due-late' : '') + '">Due ' + esc(relDayLower(p.due_date)) + '</span>');
     if (scheduled) meta.push('next: ' + esc(relDay(scheduled.block_start)) + ' ' + esc(hm(scheduled.block_start)));
     if (away) meta.push(away + ' in ' + (hz(p) === 'long' ? 'short term' : 'long term'));
@@ -714,6 +817,8 @@
     if (isOpen) {
       const acts = [];
       if (!done && kids.length < 10 && !metaOf(p).kind) acts.push('<button class="pill" type="button" data-act="add-parts">Add parts</button>');
+      if (metaOf(p).kind === 'film' && !done) acts.push('<button class="pill" type="button" data-act="import-more">Add lines</button>');
+      if (!done) acts.push('<button class="pill" type="button" data-add-res="' + esc(p.id) + '">Add resource</button>');
       acts.push('<button class="pill" type="button" data-act="edit">Edit</button>');
       if (!done) acts.push(hz(p) === 'long'
         ? '<button class="pill" type="button" data-act="to-short">Move to short term</button>'
@@ -722,6 +827,7 @@
         : '<button class="pill" type="button" data-act="done">Mark all done</button>');
       acts.push('<button class="pill danger" type="button" data-act="delete">Delete plan</button>');
       body = '<div class="plan-parts">' + kids.map(k => taskRow(k, { inPlan: true })).join('') + '</div>' +
+        (resOf(p.id).length ? '<div class="plan-res">' + resBlock(p, false) + '</div>' : '') +
         (selecting ? '' : (p.details ? '<p class="plan-details">' + esc(p.details) + '</p>' : '') +
           '<div class="row-actions plan-actions">' + acts.join('') + '</div>');
     }
@@ -736,7 +842,7 @@
       '</div>' + body + '</div>';
   }
 
-  const itemRow = (t, opts) => (hasKids(t) ? planCard(t, opts) : taskRow(t, opts));
+  const itemRow = (t, opts) => (hasKids(t) && !t.parent_id ? planCard(t, opts) : taskRow(t, opts));
 
   function group(title, tasks, opts, cls) {
     if (!tasks.length) return '';
@@ -905,9 +1011,10 @@
 
   function renderLong() {
     const open = openTasks().filter(t => hz(t) === 'long');
-    const plans = open.filter(t => hasKids(t)).sort((a, b) => String(a.due_date || '9999').localeCompare(String(b.due_date || '9999')) || String(a.created).localeCompare(String(b.created)));
+    const isTopPlan = t => { const p = parentOf(t); return hasKids(t) && !(p && p.status !== 'binned' && hz(p) === 'long'); };
+    const plans = open.filter(isTopPlan).sort((a, b) => String(a.due_date || '9999').localeCompare(String(b.due_date || '9999')) || String(a.created).localeCompare(String(b.created)));
     const singles = open.filter(t => {
-      if (hasKids(t)) return false;
+      if (isTopPlan(t)) return false;
       const p = parentOf(t);
       return !(p && p.status !== 'binned' && hz(p) === 'long');
     }).sort(byTime);
@@ -1132,9 +1239,54 @@
     $('#view-review').innerHTML = html;
   }
 
+  /* A film's line-range task on its own page: notes, resources, then the scenes with their details. */
+  const VIEW_NAMES = { today: 'Today', week: 'Week', done: 'Done', long: 'Long term', notes: 'Notes', review: 'Review' };
+  function renderTaskDetail() {
+    const t = cache.tasks.find(x => x.id === detailId);
+    if (!t || t.status === 'binned') return false;
+    const p = parentOf(t);
+    const kids = kidsOf(t.id);
+    const kd = kids.filter(k => k.status === 'done').length;
+    const done = t.status === 'done';
+    const scenes = kids.length && kids.every(isScene);
+    $('#dayTitle').textContent = t.title;
+    $('#daySub').textContent = [p ? p.title : '',
+      t.block_start ? relDay(t.block_start) + ', ' + hm(t.block_start) + '–' + hm(t.block_end) : hz(t) === 'long' ? 'Long term, no date yet' : 'Short term, no time yet']
+      .filter(Boolean).join(', ');
+    const acts = ['<button class="pill" type="button" data-act="edit">Edit</button>'];
+    if (!done) acts.push(hz(t) === 'long'
+      ? '<button class="pill" type="button" data-act="to-short">Give it a date</button>'
+      : '<button class="pill" type="button" data-act="to-long">Move to long term</button>');
+    acts.push(done ? '<button class="pill" type="button" data-act="reopen">Reopen</button>'
+      : '<button class="pill" type="button" data-act="done">Mark all done</button>');
+    acts.push('<button class="pill" type="button" data-add-res="' + esc(t.id) + '">Add resource</button>');
+    acts.push('<button class="pill danger" type="button" data-act="delete">Delete</button>');
+    const html = '<button class="back" type="button" data-back>‹ ' + esc(p && prevView === 'long' ? p.title : VIEW_NAMES[prevView] || 'Back') + '</button>' +
+      '<div class="detail" data-id="' + esc(t.id) + '">' +
+        (selecting ? '' : '<div class="row-actions detail-actions">' + acts.join('') + '</div>') +
+        '<div class="group"><h2>Notes</h2>' + (t.details ? '<p class="detail-notes">' + esc(t.details) + '</p>'
+          : '<p class="detail-notes empty-notes">Your own notes for this part. Add them with Edit.</p>') + '</div>' +
+        (resOf(t.id).length ? '<div class="group"><h2>Resources</h2>' + resBlock(t, false) + '</div>' : '') +
+        '<div class="group"><h2>' + (scenes ? 'Scenes, ' + kd + ' of ' + kids.length + ' shot' : 'Parts, ' + kd + ' of ' + kids.length + ' done') + '</h2>' +
+          kids.map(k => (isScene(k) ? sceneRow(k) : taskRow(k, { inPlan: true }))).join('') + '</div>' +
+      '</div>';
+    $('#view-task').innerHTML = html;
+    return true;
+  }
+
+  function openDetail(id) {
+    if (view !== 'task') prevView = view;
+    detailId = id;
+    view = 'task';
+    expanded.clear();
+    render();
+    window.scrollTo(0, 0);
+  }
+
   function render() {
+    if (view === 'task' && !cache.tasks.some(t => t.id === detailId && t.status !== 'binned')) view = prevView;
     document.querySelectorAll('.view').forEach(v => { v.hidden = v.id !== 'view-' + view; });
-    const tabOf = v => (v === 'week' || v === 'done' ? 'today' : v);
+    const tabOf = v => (v === 'week' || v === 'done' ? 'today' : v === 'task' ? tabOf(prevView) : v);
     document.querySelectorAll('.tab').forEach(b => {
       if (b.dataset.view === tabOf(view)) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
@@ -1142,6 +1294,7 @@
     else if (view === 'week') renderWeek();
     else if (view === 'done') renderDone();
     else if (view === 'long') renderLong();
+    else if (view === 'task') renderTaskDetail();
     else if (view === 'notes') renderNotes();
     else renderReview();
     renderActionBar();
@@ -1422,7 +1575,7 @@
     editing = task || null;
     prefill = prefill || null;
     fromNote = prefill && prefill.noteId ? prefill.noteId : null;
-    editingPlan = Boolean(task && hasKids(task));
+    editingPlan = Boolean(task && hasKids(task) && !isShoot(task));
     const has = task && task.block_start;
     const nh = nextHalfHour();
     $('#edHeading').textContent = prefill && prefill.moveShort ? 'Move to short term'
@@ -2018,15 +2171,13 @@
     if (b < a) { const t = a; a = b; b = t; }
     const pick = scenes.slice(a, b + 1);
     const parts = Math.min(Number(radio('impSplit')) || 1, pick.length || 1);
-    const name = $('#impName').value.trim() || 'Shooting plan';
     const size = Math.ceil(pick.length / parts);
     const chunks = [];
     for (let i = 0; i < parts; i++) {
       const sc = pick.slice(i * size, (i + 1) * size);
       if (!sc.length) continue;
       const range = sc[0].meta.line === sc[sc.length - 1].meta.line ? 'Line ' + sc[0].meta.line : 'Lines ' + sc[0].meta.line + '–' + sc[sc.length - 1].meta.line;
-      const whole = a === 0 && b === scenes.length - 1 && parts === 1;
-      chunks.push({ title: whole ? name : name + ' · ' + range, scenes: sc });
+      chunks.push({ title: range, scenes: sc });
     }
     return chunks;
   }
@@ -2035,16 +2186,23 @@
     const chunks = impChunks();
     const total = chunks.reduce((n, c) => n + c.scenes.length, 0);
     const first = chunks[0] ? chunks[0].scenes.slice(0, 4) : [];
+    const proj = $('#impProject').value ? cache.tasks.find(t => t.id === $('#impProject').value) : null;
+    const pname = proj ? proj.title : $('#impName').value.trim() || 'Shooting plan';
+    $('#impNameRow').hidden = Boolean(proj);
     $('#impPreview').innerHTML = total
-      ? '<p><b>' + total + (total === 1 ? ' scene' : ' scenes') + ' in ' + chunks.length + (chunks.length === 1 ? ' task' : ' tasks') + ', in Long term</b></p>' +
+      ? '<p><b>' + total + (total === 1 ? ' scene' : ' scenes') + ' in ' + chunks.length + (chunks.length === 1 ? ' task' : ' tasks') + ', in the project "' + esc(pname) + '"</b></p>' +
         '<ul class="mini">' + chunks.map(c => '<li>' + esc(c.title) + '<small>' + c.scenes.length + ' scenes</small></li>').join('') + '</ul>' +
         '<p class="hint">First scenes:</p><ul class="mini scenes">' + first.map(s => '<li><b>' + esc(s.title) + '</b>' + (s.details ? '<span>' + esc(s.details.split('\n')[0]) + '</span>' : '') + '</li>').join('') + '</ul>'
       : '<p class="hint">No rows found.</p>';
     $('#impGo').disabled = !total;
   }
 
-  function openImport() {
+  function openImport(projectId) {
     imp = null;
+    const films = cache.tasks.filter(t => !t.parent_id && t.status !== 'binned' && metaOf(t).kind === 'film' && !t._local);
+    $('#impProject').innerHTML = '<option value="">A new project</option>' +
+      films.map(f => '<option value="' + esc(f.id) + '">' + esc(f.title) + '</option>').join('');
+    $('#impProject').value = projectId && films.some(f => f.id === projectId) ? projectId : '';
     $('#impFile').value = '';
     $('#impBody').hidden = true;
     $('#impError').textContent = '';
@@ -2079,7 +2237,7 @@
   $('#impHeader').addEventListener('change', fillImportControls);
   importDlg.addEventListener('change', e => {
     if (e.target.closest('[data-map]')) fillRange();
-    else if (e.target.closest('#impFrom, #impTo, input[name="impSplit"]')) renderImportPreview();
+    else if (e.target.closest('#impFrom, #impTo, #impProject, input[name="impSplit"]')) renderImportPreview();
   });
   $('#impName').addEventListener('input', renderImportPreview);
   $('#impCancel').addEventListener('click', () => importDlg.close());
@@ -2088,14 +2246,89 @@
     if (!imp) return;
     const chunks = impChunks();
     if (!chunks.length) return;
-    const job = { kind: 'import', qid: newId(), plan: { name: $('#impName').value.trim() || 'Shooting plan', file: imp.file,
-      area: radio('impArea') || 'personal', horizon: 'long', chunks: chunks } };
+    const projectId = $('#impProject').value || undefined;
+    const proj = projectId ? cache.tasks.find(t => t.id === projectId) : null;
+    const job = { kind: 'import', qid: newId(), plan: { name: proj ? proj.title : $('#impName').value.trim() || 'Shooting plan', file: imp.file,
+      projectId: projectId, area: proj ? proj.area : radio('impArea') || 'personal', horizon: 'long', chunks: chunks } };
+    if (proj) expandedPlans.add(proj.id);
     cache.tasks = cache.tasks.concat(importPlaceholders(job));
     enqueue(job);
     save(KEYS.cache, cache);
     importDlg.close();
     go('long');
     if (!configured() || !navigator.onLine) toast('Import saved on this device', 'It is sent when you are online and connected.');
+  });
+
+  /* ---------------- Resources ---------------- */
+
+  const resDlg = $('#resDlg');
+  let resEditing = null;         // the resource being edited, or null when adding
+  let resTaskId = null;
+
+  function openResDlg(res, taskId) {
+    const t = cache.tasks.find(x => x.id === taskId);
+    if (!t) return;
+    if (t._local) { toast('Still saving', 'Add resources once the task has synced.', true); return; }
+    resEditing = res || null;
+    resTaskId = taskId;
+    $('#resHeading').textContent = res ? 'Edit resource' : 'Add resource';
+    $('#resFor').textContent = 'For: ' + (isScene(t) ? 'Line ' + metaOf(t).line + (parentOf(t) ? ', ' + parentOf(t).title : '') : t.title);
+    $('#resName').value = res ? res.name : '';
+    $('#resNote').value = res ? res.note || '' : '';
+    $('#resError').textContent = '';
+    $('#resError').className = 'test-result';
+    $('#resSave').textContent = res ? 'Save' : 'Add';
+    $('#resCancel').textContent = res ? 'Cancel' : 'Done';
+    const del = $('#resDelete');
+    del.hidden = !res;
+    del.textContent = 'Delete';
+    delete del.dataset.confirm;
+    if (typeof resDlg.showModal === 'function') resDlg.showModal(); else resDlg.setAttribute('open', '');
+    $('#resName').focus();
+  }
+
+  function toggleResource(r) {
+    r.status = r.status === 'got' ? 'needed' : 'got';
+    enqueue({ kind: 'res_update', id: r.id, fields: { status: r.status } });
+    save(KEYS.cache, cache);
+    render();
+  }
+
+  $('#resForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const name = $('#resName').value.trim();
+    const note = $('#resNote').value.trim();
+    const out = $('#resError');
+    if (!name) { out.textContent = 'Write what is needed.'; out.className = 'test-result bad'; $('#resName').focus(); return; }
+    if (resEditing) {
+      const r = cache.resources.find(x => x.id === resEditing.id);
+      if (r) { r.name = name; r.note = note; }
+      enqueue({ kind: 'res_update', id: resEditing.id, fields: { name: name, note: note } });
+      save(KEYS.cache, cache);
+      resDlg.close();
+    } else {
+      const job = { kind: 'res_add', qid: newId(), task_id: resTaskId, name: name, note: note };
+      cache.resources.push({ id: 'local-' + job.qid, task_id: resTaskId, name: name, note: note, status: 'needed', _local: true });
+      enqueue(job);
+      save(KEYS.cache, cache);
+      $('#resName').value = '';
+      $('#resNote').value = '';
+      out.textContent = 'Added: ' + name + '. Add another, or tap Done.';
+      out.className = 'test-result ok';
+      $('#resName').focus();
+    }
+    render();
+  });
+  $('#resCancel').addEventListener('click', () => resDlg.close());
+  $('#resDelete').addEventListener('click', () => {
+    const b = $('#resDelete');
+    if (!resEditing) return;
+    if (!b.dataset.confirm) { b.dataset.confirm = '1'; b.textContent = 'Tap again to delete'; return; }
+    cache.resources = cache.resources.filter(x => x.id !== resEditing.id);
+    enqueue({ kind: 'res_delete', id: resEditing.id });
+    save(KEYS.cache, cache);
+    resDlg.close();
+    render();
   });
 
   /* ---------------- Settings ---------------- */
@@ -2139,6 +2372,7 @@
   let lastShort = 'today';
   function go(v) {
     view = v;
+    detailId = v === 'task' ? detailId : null;
     if (v === 'today' || v === 'week') lastShort = v;        // Done is a look back; coming back starts at Today or Week
     if (selecting) { selecting = null; selected.clear(); }
     render();
@@ -2155,7 +2389,7 @@
     $('#main').addEventListener('pointerdown', e => {
       if (e.button && e.button !== 0) return;
       const el = e.target.closest('.task[data-id], .plan[data-id], .note[data-note], .note[data-photo]');
-      if (!el || e.target.closest('input, textarea, select, a, .row-actions, .note-actions')) return;
+      if (!el || e.target.closest('input, textarea, select, a, .row-actions, .note-actions, .res-list, .add-res')) return;
       const id = el.dataset.id || el.dataset.note || el.dataset.photo;
       if (!id || /^local-/.test(id)) return;
       target = el; startX = e.clientX; startY = e.clientY;
@@ -2198,6 +2432,15 @@
   $('#main').addEventListener('click', e => {
     if (suppressClick) { suppressClick = false; e.preventDefault(); return; }
     if (e.target.closest('[data-open-settings]')) { openSettings(); return; }
+    if (e.target.closest('[data-back]')) { go(prevView); return; }
+    const addRes = e.target.closest('[data-add-res]');
+    if (addRes) { openResDlg(null, addRes.dataset.addRes); return; }
+    const resAct = e.target.closest('[data-res-act]');
+    if (resAct) {
+      const r = (cache.resources || []).find(x => x.id === resAct.closest('[data-res]').dataset.res);
+      if (r && !r._local) { if (resAct.dataset.resAct === 'toggle') toggleResource(r); else openResDlg(r, r.task_id); }
+      return;
+    }
     if (e.target.closest('[data-add-task]')) { openEditor(null); return; }
     const sub = e.target.closest('.subtab[data-view]');
     if (sub) { go(sub.dataset.view); return; }
@@ -2252,7 +2495,8 @@
     const toTask = e.target.closest('[data-note-task]');
     if (toTask) {
       const n = cache.notes.find(x => x.id === toTask.closest('[data-note]').dataset.note);
-      if (n) openEditor(null, { noteId: n.id, title: n.title, details: n.body, area: n.area });
+      if (n) openEditor(null, { noteId: n.id, title: n.title, details: n.body, area: n.area,
+        horizon: /\blong[\s-]?term\b/i.test(n.title + ' ' + n.body) ? 'long' : 'short' });
       return;
     }
     const chip = e.target.closest('[data-filter]');
@@ -2283,6 +2527,8 @@
     }
     if (act === 'toggle') { if (expanded.has(id)) expanded.delete(id); else expanded.add(id); render(); }
     else if (act === 'toggle-plan') { if (expandedPlans.has(id)) expandedPlans.delete(id); else expandedPlans.add(id); render(); }
+    else if (act === 'open') openDetail(id);
+    else if (act === 'import-more') openImport(id);
     else if (act === 'edit') openEditor(task);
     else if (act === 'done') setTaskStatus(id, 'done');
     else if (act === 'reopen') setTaskStatus(id, 'open');
@@ -2290,7 +2536,7 @@
     else if (act === 'add-parts') openSplit(task, true);
     else if (act === 'to-long') moveHorizon([id], 'long');
     else if (act === 'to-short') {
-      if (hasKids(task)) moveHorizon([id], 'short');
+      if (hasKids(task) && !isShoot(task)) moveHorizon([id], 'short');
       else openEditor(task, { moveShort: true });
     } else if (act === 'delete') {
       if (btn.dataset.confirm) {

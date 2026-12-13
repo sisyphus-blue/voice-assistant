@@ -599,3 +599,48 @@ ul.mini.scenes li span { color: var(--muted); font-size: var(--step--1); }
 .split-names input { min-width: 0; width: 100%; }
 #impBody { display: grid; gap: 14px; }
 #impError:empty { display: none; }
+
+/* ---------- v2.1: resources, scenes, task page ---------- */
+
+.needs { color: var(--late); font-weight: 700; }
+.task .title.opens::after { content: " ›"; color: var(--muted); }
+
+.res-list { margin: 8px 0 4px; }
+.res-head { margin: 0 0 4px; font-size: var(--step--1); font-weight: 700; color: var(--muted); }
+.res { display: grid; grid-template-columns: 36px 1fr; align-items: start; border-bottom: 1px solid var(--line); }
+.res:last-of-type { border-bottom: 0; }
+.res-check { width: 36px; height: 36px; border: 0; background: none; padding: 0; display: grid; place-items: center; }
+.res-check span { width: 20px; height: 20px; border-radius: 5px; border: 2px solid var(--muted); display: grid; place-items: center; }
+.res-check[aria-pressed="true"] span { background: var(--muted); border-color: var(--muted); }
+.res-check[aria-pressed="true"] span::after {
+  content: ""; width: 9px; height: 5px; margin-top: -3px;
+  border-left: 2.5px solid var(--paper); border-bottom: 2.5px solid var(--paper); transform: rotate(-45deg);
+}
+.res-text { border: 0; background: none; text-align: left; padding: 7px 0; min-width: 0; overflow-wrap: anywhere; font-size: var(--step-0); }
+.res-text small { display: block; color: var(--muted); font-size: var(--step--1); }
+.res.got .res-text span { text-decoration: line-through; color: var(--muted); }
+.add-res { border: 0; background: none; padding: 8px 0; color: var(--muted); font-size: var(--step--1); font-weight: 700; }
+.plan-res { margin: 6px 0 0 calc(4.6rem + 30px); }
+.task .more .res-list p, .task .more .res-list small { margin: 0; }
+
+/* A scene: tick on the left, details below the line number */
+.task.scene { grid-template-columns: 44px 1fr; column-gap: 8px; padding: 12px 0; }
+.task.scene .check { order: -1; margin-top: -8px; }
+.task.scene.selected { background: color-mix(in srgb, var(--work) 8%, transparent); }
+.task.scene .sel { order: -1; margin-top: -8px; }
+.scene-body { min-width: 0; }
+.scene-body .title { font-weight: 700; }
+.scene-body .kv { margin: 2px 0 0; font-size: var(--step--1); }
+.scene-body .kv > span:first-child:not(.hz) { color: var(--muted); margin-right: 6px; }
+.scene-body .kv.extra { color: var(--muted); }
+.scene-body .desc { margin: 6px 0 0; }
+.scene-body .row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.task.scene.done .title { text-decoration: line-through; color: var(--muted); }
+.task.scene.done .desc { color: var(--muted); }
+.plan-parts .task.scene { padding-left: calc(4.6rem - 32px); }
+
+/* Task page */
+.back { border: 0; background: none; padding: 12px 0 0; color: var(--work); font-weight: 700; font-size: var(--step--1); }
+.detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.detail-notes { margin: 0; white-space: pre-wrap; }
+.empty-notes { color: var(--muted); }

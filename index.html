@@ -35,6 +35,7 @@
     <section id="view-week" class="view" aria-label="Week" hidden></section>
     <section id="view-done" class="view" aria-label="Done" hidden></section>
     <section id="view-long" class="view" aria-label="Long term" hidden></section>
+    <section id="view-task" class="view" aria-label="Task" hidden></section>
     <section id="view-notes" class="view" aria-label="Notes" hidden>
       <label class="search">
         <span class="visually-hidden">Search notes</span>
@@ -143,7 +144,7 @@
         <input id="edTitle" type="text" maxlength="300" autocomplete="off">
       </label>
       <label>Notes
-        <textarea id="edDetails" rows="3" maxlength="2000"></textarea>
+        <textarea id="edDetails" rows="3" maxlength="8000"></textarea>
       </label>
       <fieldset class="seg">
         <legend>Area</legend>
@@ -391,7 +392,8 @@
           </div>
           <label class="check-label"><input id="impHeader" type="checkbox" checked> First row is a header</label>
         </fieldset>
-        <label>Plan name <input id="impName" type="text" maxlength="120" autocomplete="off"></label>
+        <label>Add to <select id="impProject"><option value="">A new project</option></select></label>
+        <label id="impNameRow">Project name <input id="impName" type="text" maxlength="120" autocomplete="off"></label>
         <div class="row3 row2">
           <label>From line <select id="impFrom"></select></label>
           <label>To line <select id="impTo"></select></label>
@@ -413,6 +415,26 @@
       <div class="form-actions">
         <button id="impCancel" type="button" class="secondary">Cancel</button>
         <button id="impGo" type="submit" class="primary" disabled>Import</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- A resource: something a task needs -->
+  <dialog id="resDlg" class="settings">
+    <form id="resForm" novalidate>
+      <h2 id="resHeading">Add resource</h2>
+      <p id="resFor" class="hint"></p>
+      <label>What's needed
+        <input id="resName" type="text" maxlength="200" autocomplete="off" placeholder="LED strips">
+      </label>
+      <label>Note (optional)
+        <input id="resNote" type="text" maxlength="1000" autocomplete="off" placeholder="Size, colour, where to get it">
+      </label>
+      <p id="resError" class="test-result" role="status"></p>
+      <div class="form-actions">
+        <button id="resDelete" type="button" class="text-btn danger-text" hidden>Delete</button>
+        <button id="resCancel" type="button" class="secondary">Done</button>
+        <button id="resSave" type="submit" class="primary">Add</button>
       </div>
     </form>
   </dialog>
